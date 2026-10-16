@@ -187,17 +187,21 @@
   map.getPane("labels").style.pointerEvents="none";
 
 
-  const baseStreets=L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors © CARTO"});
+  // Light-gray street basemap (Esri, no API key). Replaces CARTO Voyager, which now
+  // stamps an "API KEY REQUIRED" watermark on unauthenticated tiles. Esri Light Gray
+  // is native to z16, so upscale beyond that (maxNativeZoom) instead of showing blanks.
+  const baseStreets=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:16,attribution:"Esri, HERE, Garmin, © OpenStreetMap contributors"});
+  const streetLabels=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:16,pane:"labels"});
   const baseOSM=L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors"});
   const baseSat=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,attribution:"Esri, Maxar, Earthstar Geographics"});
   const satLabels=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,pane:"labels"});
-  baseStreets.addTo(map);
+  baseStreets.addTo(map);streetLabels.addTo(map);
   map.zoomControl.setPosition("bottomright");
   function setBasemap(k){
-    [baseStreets,baseOSM,baseSat,satLabels].forEach(l=>{if(map.hasLayer(l))map.removeLayer(l);});
+    [baseStreets,streetLabels,baseOSM,baseSat,satLabels].forEach(l=>{if(map.hasLayer(l))map.removeLayer(l);});
     if(k==="sat"){baseSat.addTo(map);satLabels.addTo(map);}
     else if(k==="osm")baseOSM.addTo(map);
-    else baseStreets.addTo(map);
+    else {baseStreets.addTo(map);streetLabels.addTo(map);}
   }
 
   const bounds=[[latBot,lngL],[latTop,lngR]];

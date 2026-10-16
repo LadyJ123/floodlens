@@ -116,6 +116,10 @@ GROUPS = [
      "aliases":["silver spring"], "videos":[]},
     {"name":"Spring Valley", "lat":39.413817, "lng":-76.644903,
      "aliases":["spring valley"], "videos":[]},
+    {"name":"Stony Run at Wyndhurst (Cold Spring Ln)", "lat":39.3544, "lng":-76.6296,
+     "aliases":["stony run"], "videos":[]},
+    {"name":"Moore's Run at Moravia Industrial Park", "lat":39.3162, "lng":-76.5435,
+     "aliases":["moores run","moore's run"], "videos":[]},
 ]
 
 ALIAS = {}

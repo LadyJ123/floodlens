@@ -8,3 +8,19 @@ __pycache__/
 # OS junk
 Thumbs.db
 .DS_Store
+
+# --- keep the published tool to the actual web app only ---
+*.exe
+# backups & scratch copies
+_BACKUP_floodlens_*/
+*.bak_session*
+*.streambak
+data/*.bak_session*
+data/*.streambak
+data/reports.js.bak_session3
+data/reports.js.streambak
+# internal build / analysis scripts (not part of the web app)
+_make_*.py
+_rebuild_all.py
+# internal planning / summary docs
+*.docx

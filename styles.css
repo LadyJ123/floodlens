@@ -38,10 +38,23 @@
   .stat .n{font-size:22px;font-weight:800;line-height:1}
   .stat .l{font-size:11px;opacity:.85;margin-top:2px}
   .stat.alert .n{color:#ff9d8a} .stat.good .n{color:#7ee0a6}
-  .main{flex:1 1 auto;display:grid;grid-template-columns:1fr 340px;min-height:340px;position:relative}
-  .mapcol{position:relative}
+  .main{flex:1 1 auto;display:block;min-height:340px;position:relative}
+  .mapcol{position:relative;height:calc(100vh - 150px);min-height:420px}
   #map{width:100%;height:100%;background:#dde7ee}
-  .legend{position:absolute;right:10px;bottom:180px;z-index:600;background:rgba(255,255,255,.95);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font-size:11px;box-shadow:0 2px 10px rgba(0,0,0,.12)}
+  .legend{position:absolute;right:340px;bottom:120px;z-index:600;background:rgba(255,255,255,.95);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font-size:11px;box-shadow:0 2px 10px rgba(0,0,0,.12);max-height:calc(100% - 150px);overflow-y:auto}
+.leg-head{cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:11.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--ink)}
+.leg-body{margin-top:7px}
+/* Hover-to-open panels: collapsed by default, expand on hover of the panel
+   (or when pinned open by a click). Header stays visible as the clickable cue. */
+.hoverpanel .lp-body,.hoverpanel .leg-body,.hoverpanel #sideBody{display:none}
+/* click-driven accordion: a panel opens only when pinned (clicked) and stays open
+   until another panel is clicked. No hover-open, so it won't feel like a temporary pin. */
+.hoverpanel.pinopen .lp-body,.hoverpanel.pinopen .leg-body,.hoverpanel.pinopen #sideBody{display:block}
+#sideBody{margin-top:8px;overflow-y:auto}
+.lp-head,#sideToggle{cursor:pointer}
+.lp-head::after,.leg-head::after,#sideToggle .afterhint{content:""}
+/* subtle hint that the header is expandable */
+.hoverpanel .lp-head,.hoverpanel .leg-head,.hoverpanel #sideToggle{position:relative}
   .legend .r{display:flex;align-items:center;gap:7px;margin:2px 0;color:var(--muted)}
   .legend .sw{width:16px;height:11px;border-radius:2px;flex:0 0 auto}
   .legend .legrow{display:flex;gap:10px;align-items:flex-start}
@@ -57,6 +70,9 @@
   .legend .bstat .n2{margin-left:auto;font-weight:700;color:var(--ink)}
 
   .mapsearch{position:absolute;right:10px;top:10px;z-index:600;display:flex;gap:4px;background:#fff;padding:5px;border:1px solid var(--line);border-radius:8px;box-shadow:0 1px 6px rgba(0,0,0,.2)}
+  .bldghint{position:absolute;left:50%;top:14px;transform:translateX(-50%);z-index:655;background:#b4690a;color:#fff;font-size:13px;font-weight:600;padding:8px 16px;border-radius:18px;box-shadow:0 3px 12px rgba(0,0,0,.35);text-align:center;max-width:70%;line-height:1.35;cursor:default;animation:bhpulse 1.8s ease-in-out infinite}
+  .bldghint b{color:#ffe08a}
+  @keyframes bhpulse{0%,100%{box-shadow:0 3px 12px rgba(0,0,0,.35)}50%{box-shadow:0 3px 18px rgba(180,105,10,.85)}}
   .mapsearch input{border:1px solid var(--line);border-radius:6px;padding:5px 7px;font-size:12px;width:150px}
   .mapsearch button{border:0;background:var(--navy);color:#fff;border-radius:6px;padding:5px 10px;cursor:pointer;font-weight:600;font-size:12px}
   .mapsearch button#pickBtn{background:#34618a}
@@ -65,7 +81,10 @@
   .chev{border:1px solid var(--line);background:#fff;color:var(--steel);border-radius:6px;font-size:10.5px;font-weight:700;padding:2px 7px;cursor:pointer;margin-left:auto}
   .wlbl{background:rgba(255,255,255,.78);border:1px solid #7fb8c9;border-radius:4px;font-size:10px;font-weight:700;color:#0e7490;padding:0 5px;box-shadow:none}
   .wlbl:before{display:none}
-  .lpanel{position:absolute;left:10px;top:82px;z-index:650;background:rgba(255,255,255,.97);border:1px solid var(--line);border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,.15);width:236px;font-size:12px;max-height:calc(100% - 96px);display:flex;flex-direction:column}
+  .lpanel{position:absolute;left:10px;bottom:92px;z-index:650;background:rgba(255,255,255,.97);border:1px solid var(--line);border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,.15);width:236px;font-size:12px;max-height:calc(100% - 110px);display:flex;flex-direction:column}
+/* when expanded (hover/pin) the body scrolls upward from the bottom-anchored header */
+.lpanel .lp-body{overflow-y:auto}
+.hoverpanel.pinopen{z-index:660}
   .lp-head{padding:8px 11px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-weight:700;font-size:12.5px}
   .lp-body{padding:0 11px 10px;overflow-y:auto;border-top:1px solid var(--line)}
   .lp-sec{font-size:10px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);margin:9px 0 3px;font-weight:700}
@@ -79,8 +98,10 @@
   .choroleg .bar{height:10px;border-radius:3px;background:linear-gradient(to right,#edf8e9,#bae4b3,#74c476,#31a354,#006d2c);border:1px solid var(--line)}
   .choroleg .lbl{display:flex;justify-content:space-between;font-size:9.5px;color:var(--muted);margin-top:1px}
   .lpnote{font-size:10px;color:var(--muted);line-height:1.4;margin-top:3px}
-  .side{background:var(--card);border-left:1px solid var(--line);padding:13px;overflow-y:auto}
-  .side h3{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);margin:4px 0 8px;display:flex;align-items:center;gap:6px}
+  .side{position:absolute;right:10px;bottom:14px;z-index:655;width:320px;max-height:calc(100% - 120px);
+    background:rgba(255,255,255,.97);border:1px solid var(--line);border-radius:10px;
+    box-shadow:0 2px 10px rgba(0,0,0,.15);padding:9px 11px;overflow-y:auto;display:flex;flex-direction:column}
+  .side h3{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);margin:0;display:flex;align-items:center;gap:6px;cursor:pointer}
   .iso{border:1px solid var(--line);border-left:4px solid var(--iso);border-radius:8px;padding:8px 10px;margin-bottom:7px}
   .iso.clear{border-left-color:var(--ok)}
   .iso .nm{font-weight:700;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:6px}
@@ -100,12 +121,12 @@
   .stnmk{width:24px;height:24px;border-radius:50%;background:#fff;border:3px solid #34618a;color:#10243b;font-weight:800;font-size:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(0,0,0,.5)}
   .ptmini{display:inline-flex;width:15px;height:15px;border-radius:50%;background:#15324f;color:#fff;font-size:9px;font-weight:800;align-items:center;justify-content:center;flex:0 0 auto}
   .cursordepth{position:absolute;z-index:700;display:none;background:rgba(21,50,79,.95);color:#fff;font-size:11.5px;font-weight:600;padding:3px 8px;border-radius:6px;pointer-events:none;white-space:nowrap;box-shadow:0 1px 5px rgba(0,0,0,.3)}
-  .bmctl{position:absolute;right:10px;bottom:14px;z-index:650;display:flex;flex-direction:column-reverse;gap:6px;align-items:flex-end}
+  .bmctl{position:absolute;left:52px;bottom:14px;z-index:650;display:flex;flex-direction:row;gap:6px;align-items:flex-end}
   .leaflet-bottom.leaflet-right .leaflet-control-zoom{margin-right:14px;margin-bottom:80px}
   .bmopt{width:58px;height:58px;border-radius:10px;overflow:hidden;position:relative;cursor:pointer;border:2px solid #fff;box-shadow:0 1px 6px rgba(0,0,0,.35);display:none;flex:0 0 auto;background:#dde7ee}
   .bmopt img{width:100%;height:100%;object-fit:cover;display:block}
   .bmopt span{position:absolute;left:0;right:0;bottom:0;background:rgba(10,25,45,.72);color:#fff;font-size:9px;font-weight:700;text-align:center;padding:2px 0}
-  .bmopt.on{display:block;border-color:var(--steel)}
+  .bmopt.on{display:block;border-color:var(--steel);box-shadow:0 0 0 2px var(--steel),0 1px 6px rgba(0,0,0,.35)}
   .bmctl:hover .bmopt{display:block}
   .modal{position:fixed;inset:0;background:rgba(10,20,32,.55);z-index:1000;display:none;align-items:center;justify-content:center;padding:16px}
   .modal.on{display:flex}
@@ -156,7 +177,18 @@
   #lbZoomCtl button#lbZoomReset{width:auto;padding:0 12px;font-size:13px}
   #lbZoomCtl button:hover{background:rgba(52,132,220,.85)}
   .rclpin{font-size:16px;text-align:center;line-height:20px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.5))}
-  @media(max-width:860px){.main{grid-template-columns:1fr;grid-template-rows:58vh auto}.side{border-left:0;border-top:1px solid var(--line)}}
+.campin{font-size:15px;text-align:center;line-height:20px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.45))}
+.wxpin{width:24px;height:24px;border-radius:50%;border:2px solid #fff;color:#fff;font-size:13px;
+  text-align:center;line-height:20px;box-shadow:0 1px 3px rgba(0,0,0,.45)}
+.usgspin{width:22px;height:22px;border-radius:4px;border:2px solid #fff;background:#0369a1;color:#fff;
+  font-size:11px;text-align:center;line-height:18px;box-shadow:0 1px 3px rgba(0,0,0,.45)}
+.noaapin{width:24px;height:24px;border-radius:50%;border:2px solid #fff;color:#fff;font-size:13px;
+  text-align:center;line-height:20px;box-shadow:0 1px 3px rgba(0,0,0,.45)}
+
+.floodtag{display:inline-block;margin-top:2px;padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600;color:#fff}
+.floodtag-coastal{background:#2563eb}
+.floodtag-inland{background:#d97706}
+  @media(max-width:860px){.mapcol{height:calc(100vh - 150px)}.side{width:260px}.lpanel{width:210px}}
   /* welcome portal */
   .wsheet{background:#fff;border-radius:14px;max-width:780px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.35);overflow:hidden;display:grid;grid-template-columns:1.15fr 1fr;min-height:400px}
   .wbd{padding:26px 28px;display:flex;flex-direction:column;gap:11px}

@@ -11,7 +11,77 @@
   const S={rp:10,dur:1,cond:"base"};
   const RAIN={10:{1:2.1,24:4.9},100:{1:3.3,24:8.3}}; // NOAA Atlas 14, inches
   function gimul(){return S.cond==="gi"?0.70:1;} // green-infrastructure depth reduction
-  function scenKey(){return S.rp+"_"+S.dur;}
+
+  // ---------- FORECAST mode (pluvial / rain-on-grid) ----------
+  // Two modes share the SAME CityCAT depth grids and every downstream feature:
+  //   "design"   -> pick one of the 4 pre-run design storms (rp x dur)   [original behavior]
+  //   "forecast" -> enter a forecast RAINFALL (inches) + duration; we snap to the nearest
+  //                 pre-computed CityCAT run for that duration and scale depth by the ratio
+  //                 of entered rain to that run's rain (clamped). This mirrors the funded
+  //                 "pre-computed rainfall library" plan; a true per-value run is a later option.
+  const MODE={cur:"design"};
+  // forecast inputs: rainfall (in), duration (h), focus point (lat/lng or null=whole Beltway),
+  // focus radius (mi; 0 = whole Beltway), and animation time (0..1 of the modeled maximum)
+  const FC={rain:3.3,dur:1,lat:null,lng:null,rad:1,animT:1};
+  // nearest design run (rp) for a forecast rainfall at a given duration
+  function fcNearest(){
+    const dur=FC.dur, r10=RAIN[10][dur], r100=RAIN[100][dur];
+    return (Math.abs(FC.rain-r10)<=Math.abs(FC.rain-r100))
+      ? {rp:10, base:r10} : {rp:100, base:r100};
+  }
+  // depth scale applied on top of the chosen grid (1 in design mode). In forecast mode we
+  // scale by rainfall ratio AND by the animation time (water building up to the maximum).
+  function depthScale(){
+    if(MODE.cur!=="forecast")return 1;
+    const n=fcNearest(); let s=n.base>0?FC.rain/n.base:1;
+    if(s<0)s=0; if(s>2.5)s=2.5;   // clamp: DEMO approximation, not a new CityCAT run
+    const t=(FC.animT==null)?1:Math.max(0,Math.min(1,FC.animT));
+    return s*t;
+  }
+  // is a lat/lng inside the current forecast focus? (true everywhere when no focus / Beltway)
+  function inFocus(lat,lng){
+    if(MODE.cur!=="forecast"||FC.lat==null||!(FC.rad>0))return true;
+    const dx=(lng-FC.lng)*Math.cos(FC.lat*Math.PI/180), dy=lat-FC.lat;
+    return Math.sqrt(dx*dx+dy*dy)*69<=FC.rad;   // ~69 miles per degree
+  }
+  // true when a forecast focus circle is active (location + finite radius)
+  function focusActive(){return MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0;}
+  // gate for point markers (reports / 311 / live conditions): when a forecast focus is
+  // active, only keep points inside the selected area; otherwise keep everything
+  function fcPass(lat,lng){return !focusActive()||inFocus(lat,lng);}
+  // does a polygon geometry overlap the focus circle? (any vertex inside the circle, OR the
+  // focus center inside the polygon) — used to clip ZIP-polygon layers like insurance claims
+  function geomIntersectsFocus(geom){
+    if(!focusActive()||!geom)return true;
+    const polys=geom.type==="MultiPolygon"?geom.coordinates:[geom.coordinates];
+    for(const poly of polys)for(const ring of poly)
+      for(const pt of ring){if(inFocus(pt[1],pt[0]))return true;}
+    // focus center inside the polygon?
+    try{if(pipGeom(geom,FC.lat,FC.lng))return true;}catch(e){}
+    return false;
+  }
+  // bounding box (Leaflet LatLngBounds) of the focus circle, for clamping server rasters
+  function focusBoundsLL(){
+    if(!focusActive())return null;
+    const dLat=FC.rad/69, dLng=FC.rad/(69*Math.cos(FC.lat*Math.PI/180));
+    if(typeof L==="undefined")return null;
+    return L.latLngBounds(L.latLng(FC.lat-dLat,FC.lng-dLng),L.latLng(FC.lat+dLat,FC.lng+dLng));
+  }
+  function scenKey(){
+    if(MODE.cur==="forecast")return fcNearest().rp+"_"+FC.dur;
+    return S.rp+"_"+S.dur;
+  }
+  // rainfall (inches) for the CURRENT scenario, whichever mode
+  function curRainIn(){return MODE.cur==="forecast"?FC.rain:RAIN[S.rp][S.dur];}
+  function curDurH(){return MODE.cur==="forecast"?FC.dur:S.dur;}
+  // short human label for the active scenario (used across popups/briefing)
+  function scenLabel(){
+    if(MODE.cur==="forecast"){
+      const n=fcNearest();
+      return FC.rain.toFixed(1)+" in / "+FC.dur+"-hr forecast";
+    }
+    return S.rp+"-year, "+S.dur+"-hour storm";
+  }
   const GW=(typeof FLOOD_GW!=="undefined")?FLOOD_GW:1, GH=(typeof FLOOD_GH!=="undefined")?FLOOD_GH:1;
   // normalized (x,y) in [0,1] -> modeled water depth in metres; y=0 is north (top row)
   function depthAt(x,y){
@@ -19,7 +89,7 @@
     const g=FLOOD_DEPTH[scenKey()]; if(!g)return 0;
     let cx=Math.round(x*(GW-1)), cy=Math.round(y*(GH-1));
     if(cx<0)cx=0; if(cx>=GW)cx=GW-1; if(cy<0)cy=0; if(cy>=GH)cy=GH-1;
-    return (g[cy*GW+cx]||0)/100*gimul();
+    return (g[cy*GW+cx]||0)/100*gimul()*depthScale();
   }
   const seeds=(typeof FLOOD_SEEDS!=="undefined"&&FLOOD_SEEDS.length)?FLOOD_SEEDS:[[.5,.5,1]];
   const BLOCK=0.30, ISO=0.40, ROADWET=0.50; // roads drawn red only where water is deep (>=0.5 m)
@@ -37,7 +107,7 @@
     if(nx<0||nx>1||ny<0||ny>1)return 0;
     let cx=Math.round(nx*(GW-1)), cy=Math.round(ny*(GH-1));
     if(cx<0)cx=0; if(cx>=GW)cx=GW-1; if(cy<0)cy=0; if(cy>=GH)cy=GH-1;
-    return (g[cy*GW+cx]||0)/100*gimul();
+    return (g[cy*GW+cx]||0)/100*gimul()*depthScale();
   }
   // deepest modeled depth within +/- rad grid cells of a point (fills the gap for
   // buildings whose centroid falls just outside a wet cell on the coarse grid)
@@ -55,13 +125,13 @@
       const x=cx+dx,y=cy+dy; if(x<0||x>=GW||y<0||y>=GH)continue;
       const v=g[y*GW+x]||0; if(v>mx2)mx2=v;
     }
-    return mx2/100*gimul();
+    return mx2/100*gimul()*depthScale();
   }
   let roadWetCount=0;                 // impassable road stretches drawn (real count)
   function busImpactedCount(){        // MTA bus stops in >=0.10 m of modeled water
     if(!busData)return null;
     let n=0; busData.features.forEach(f=>{const c=f.geometry&&f.geometry.coordinates; if(!c)return;
-      if(inBeltway(c[1],c[0])&&depthLL(c[1],c[0])>=0.10)n++;});
+      if(inBeltway(c[1],c[0])&&inFocus(c[1],c[0])&&depthLL(c[1],c[0])>=0.10)n++;});
     return n;
   }
 
@@ -160,24 +230,53 @@
 
   // ---------- water raster ----------
   function lerp3(a,b,t){return [Math.round(a[0]+(b[0]-a[0])*t),Math.round(a[1]+(b[1]-a[1])*t),Math.round(a[2]+(b[2]-a[2])*t)];}
+  // Water raster. Render it at the EXACT depth-grid resolution (one canvas pixel per
+  // grid cell) and read FLOOD_DEPTH cell-by-cell, so the blue water lines up pixel-for-
+  // pixel with how buildings / roads / facilities are classified (no blur/offset).
+  // signature of everything that changes the water picture; used to cache the raster
+  // so we only re-render the (expensive) grid-resolution canvas when it actually changes
+  function waterSig(){
+    const clip=(MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0);
+    return scenKey()+"|"+(gimul()*depthScale()).toFixed(3)+"|"+
+      (clip?("c"+FC.lat.toFixed(4)+","+FC.lng.toFixed(4)+","+FC.rad):"all");
+  }
+  let _waterCache={sig:null,url:null};
   function waterURL(){
-    const Wc=460,Hc=430;const cvs=document.createElement("canvas");cvs.width=Wc;cvs.height=Hc;
+    const sig=waterSig();
+    if(_waterCache.sig===sig&&_waterCache.url)return _waterCache.url;   // reuse
+    const g=(typeof FLOOD_DEPTH!=="undefined")?FLOOD_DEPTH[scenKey()]:null;
+    const Wc=(g&&GW>1)?GW:460, Hc=(g&&GH>1)?GH:430;
+    const cvs=document.createElement("canvas");cvs.width=Wc;cvs.height=Hc;
     const cx=cvs.getContext("2d");const img=cx.createImageData(Wc,Hc);const dt=img.data;
     const shallow=[198,219,239],mid=[66,146,198],deep=[8,48,107];
+    const sc=gimul()*depthScale();   // green-infra + forecast rainfall/animation scaling
+    // in forecast mode with a focus, only paint water INSIDE the focus circle so the
+    // result is restricted to the selected area (not the whole Beltway)
+    const clip=(MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0);
     for(let py=0;py<Hc;py++)for(let px=0;px<Wc;px++){
-      const x=px/(Wc-1),y=py/(Hc-1);const d=depthAt(x,y);const i=(py*Wc+px)*4;
+      const i=(py*Wc+px)*4;
+      // depth for this exact cell (grid) or normalized sample (fallback)
+      let d;
+      if(g&&GW>1){d=(g[py*Wc+px]||0)/100*sc;}
+      else{d=depthAt(px/(Wc-1),py/(Hc-1));}
       if(d<0.1){dt[i+3]=0;continue;}
+      if(clip){const lat=LA(py/(Hc-1)), lng=LO(px/(Wc-1)); if(!inFocus(lat,lng)){dt[i+3]=0;continue;}}
       const t=Math.min(1,(d-0.1)/1.9);const tp=Math.pow(t,0.85);
       const c=tp<0.5?lerp3(shallow,mid,tp/0.5):lerp3(mid,deep,(tp-0.5)/0.5);
-      dt[i]=c[0];dt[i+1]=c[1];dt[i+2]=c[2];dt[i+3]=Math.round(255*(0.42+0.5*t));
+      // stronger minimum opacity so shallow (just-flooded) cells are clearly visible,
+      // matching what buildings/facilities are classified on
+      dt[i]=c[0];dt[i+1]=c[1];dt[i+2]=c[2];dt[i+3]=Math.round(255*(0.62+0.33*t));
     }
-    cx.putImageData(img,0,0);return cvs.toDataURL();
+    cx.putImageData(img,0,0);
+    const url=cvs.toDataURL();
+    _waterCache={sig,url};
+    return url;
   }
 
   // ---------- map + panes ----------
   const map=L.map("map",{preferCanvas:true}).setView([(latTop+latBot)/2,(lngL+lngR)/2],11);
   // FEMA sits above the modeled floodwater so it stays visible
-  ["landcover","soil","flood","fema","streams","road","bldg","choro","bnd"].forEach((p,i)=>{map.createPane(p).style.zIndex=318+i*7;});
+  ["landcover","soil","flood","fema","streamgrid","streams","road","bldg","choro","bnd"].forEach((p,i)=>{map.createPane(p).style.zIndex=318+i*7;});
   // mask pane hides everything OUTSIDE the Beltway polygon (clips rasters + vectors to the study area)
   map.createPane("mask").style.zIndex=585;
   map.getPane("mask").style.pointerEvents="none";
@@ -187,25 +286,47 @@
   map.getPane("labels").style.pointerEvents="none";
 
 
-  // Light-gray street basemap (Esri, no API key). Replaces CARTO Voyager, which now
-  // stamps an "API KEY REQUIRED" watermark on unauthenticated tiles. Esri Light Gray
-  // is native to z16, so upscale beyond that (maxNativeZoom) instead of showing blanks.
-  const baseStreets=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:16,attribution:"Esri, HERE, Garmin, © OpenStreetMap contributors"});
-  const streetLabels=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,maxNativeZoom:16,pane:"labels"});
-  const baseOSM=L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap contributors"});
+  // Streets basemap (Esri, no API key): muted Light Gray up to z16 (its deepest native
+  // level); from z17+ swap to Esri World Street Map, which has CRISP native tiles to z19
+  // so street names stay sharp instead of upscaling a blurry gray tile.
+  const baseStreets=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",{maxZoom:16,maxNativeZoom:16,attribution:"Esri, HERE, Garmin, © OpenStreetMap contributors"});
+  const labelsLo=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}",{maxZoom:16,maxNativeZoom:16,pane:"labels"});
+  const streetsDetail=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",{minZoom:17,maxZoom:19,maxNativeZoom:19,attribution:"Esri, HERE, Garmin, © OpenStreetMap contributors"});
   const baseSat=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,attribution:"Esri, Maxar, Earthstar Geographics"});
   const satLabels=L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",{maxZoom:19,pane:"labels"});
-  baseStreets.addTo(map);streetLabels.addTo(map);
-  map.zoomControl.setPosition("bottomright");
+  function addStreets(){baseStreets.addTo(map);labelsLo.addTo(map);streetsDetail.addTo(map);}
+  addStreets();
+  map.zoomControl.setPosition("bottomleft");
   function setBasemap(k){
-    [baseStreets,streetLabels,baseOSM,baseSat,satLabels].forEach(l=>{if(map.hasLayer(l))map.removeLayer(l);});
+    [baseStreets,labelsLo,streetsDetail,baseSat,satLabels].forEach(l=>{if(map.hasLayer(l))map.removeLayer(l);});
     if(k==="sat"){baseSat.addTo(map);satLabels.addTo(map);}
-    else if(k==="osm")baseOSM.addTo(map);
-    else {baseStreets.addTo(map);streetLabels.addTo(map);}
+    else addStreets();
+  }
+  // show the loading spinner while basemap tiles are fetching
+  [baseStreets,streetsDetail,labelsLo,baseSat].forEach(l=>{
+    l.on("loading",()=>busy(true)); l.on("load",()=>busy(false));
+  });
+
+  // transient toast (bottom-center) — used to tell the user when a layer has nothing
+  // inside the selected forecast area
+  let _toastT=null;
+  function toast(msg){
+    let el=document.getElementById("fcToast");
+    if(!el){el=document.createElement("div");el.id="fcToast";
+      el.style.cssText="position:absolute;left:50%;bottom:24px;transform:translateX(-50%);"+
+        "z-index:800;background:rgba(15,61,92,.95);color:#fff;padding:8px 14px;border-radius:8px;"+
+        "font-size:13px;box-shadow:0 2px 10px rgba(0,0,0,.3);max-width:80%;text-align:center;pointer-events:none";
+      (document.querySelector(".mapcol")||document.body).appendChild(el);}
+    el.textContent=msg; el.style.display="block";
+    if(_toastT)clearTimeout(_toastT);
+    _toastT=setTimeout(()=>{el.style.display="none";},3200);
   }
 
   const bounds=[[latBot,lngL],[latTop,lngR]];
-  const floodImgUrl=()=>(typeof FLOOD_IMG!=="undefined"&&FLOOD_IMG[scenKey()])?FLOOD_IMG[scenKey()]:waterURL();
+  // Design mode uses the crisp pre-rendered PNG for the scenario. Forecast mode draws the
+  // water from the depth grid on the fly so it reflects the rainfall scaling AND the
+  // build-up animation (the static PNG can't show a partial / scaled water level).
+  const floodImgUrl=()=>(MODE.cur!=="forecast"&&typeof FLOOD_IMG!=="undefined"&&FLOOD_IMG[scenKey()])?FLOOD_IMG[scenKey()]:waterURL();
   let floodOverlay=L.imageOverlay(floodImgUrl(),bounds,{opacity:1,interactive:false,pane:"flood"});
   const rBldg=L.canvas({pane:"bldg"});
   const rRoad=L.canvas({pane:"road"});
@@ -217,6 +338,32 @@
   // faint study-area boundary (Baltimore Beltway main watershed)
   L.geoJSON(BELTWAY,{pane:"bnd",interactive:false,style:{color:"#5d6b78",weight:1.6,opacity:.5,fill:false}}).addTo(map);
   const beltwayBounds=L.geoJSON(BELTWAY).getBounds().pad(0.02);
+
+  // ---- FORECAST FOCUS spotlight: a dimming overlay with a hole over the chosen circle,
+  // plus a dashed focus ring, so the forecast result visually focuses on the picked area ----
+  const focusLayer=L.layerGroup();      // ring + label
+  let focusMask=null;                   // dim ring-with-hole polygon
+  function clearFocusView(){
+    focusLayer.clearLayers();
+    if(focusMask){map.removeLayer(focusMask);focusMask=null;}
+  }
+  function drawFocusView(){
+    clearFocusView();
+    if(MODE.cur!=="forecast"||FC.lat==null||!(FC.rad>0))return;   // whole-Beltway = no spotlight
+    const radM=FC.rad*1609.34;
+    // dim everything, punch a circular hole over the focus (world rectangle + circle hole)
+    const world=[[-85,-200],[-85,200],[85,200],[85,-200]];
+    const hole=[]; const N=72;
+    for(let i=0;i<=N;i++){const a=2*Math.PI*i/N;
+      const dLat=(radM/111320)*Math.cos(a);
+      const dLng=(radM/(111320*Math.cos(FC.lat*Math.PI/180)))*Math.sin(a);
+      hole.push([FC.lat+dLat,FC.lng+dLng]);}
+    focusMask=L.polygon([world,hole],{pane:"mask",stroke:false,fillColor:"#0b1f2e",
+      fillOpacity:0.45,interactive:false,fillRule:"evenodd"}).addTo(map);
+    L.circle([FC.lat,FC.lng],{radius:radM,pane:"bndtop",color:"#1c6ea4",weight:2,
+      dashArray:"6 5",fill:false,interactive:false}).addTo(focusLayer);
+    if(!map.hasLayer(focusLayer))focusLayer.addTo(map);
+  }
   // true polygon clip: keep every point dataset inside the Beltway boundary shapefile
   const BELTWAY_GEOM=BELTWAY.features[0].geometry;
   function inBeltway(lat,lng){return pipGeom(BELTWAY_GEOM,lat,lng);}
@@ -248,7 +395,7 @@
   // space) to each data pane. Pane content is positioned in layer-point coords,
   // so a clipPath built from map.latLngToLayerPoint(...) lines up exactly and
   // only needs recomputing when the pixel origin moves (zoom / pan).
-  const CLIP_PANES=["landcover","soil","flood","fema","streams","road","bldg","choro"];
+  const CLIP_PANES=["landcover","soil","flood","fema","streamgrid","streams","road","bldg","choro"];
   let clipPathEl=null;
   function buildClip(){
     const NS="http://www.w3.org/2000/svg";
@@ -285,7 +432,7 @@
   }
 
 
-  const show={flood:true,reports:false,social:false,mycoast:false,news:false,closures:false,fema:false,roads:true,areas:false,bldg:true,nb:false,ws:false,streams:false,streamGrid:false,landcover:false,soil:false,infra:false,fl311:false,wb311:false};
+  const show={flood:true,reports:false,social:false,mycoast:false,cameras:false,weather:false,usgs:false,noaa:false,claims:false,hist:false,news:false,closures:false,fema:false,roads:false,areas:false,bldg:true,nb:false,ws:false,streams:false,streamGrid:false,landcover:false,soil:false,infra:false,fl311:false,wb311:false};
   const inf={fire:false,police:false,hosp:false,cool:false,nurse:false,shel:false,schPub:false,schCh:false,schInd:false,rail:false,bus:false};
   let choroMetric="none";
   let facShowAll=false;  // Emergency facility panel: show all vs flooded-only
@@ -668,7 +815,37 @@
     }
     return {tot,wet,pct:tot?wet/tot*100:0};
   }
-  // loaded building footprints flooded (centroid in >=0.10 m) inside an area
+  // Modeled flood depth (m) for a building footprint.
+  // The CityCAT water grid is PATCHY at ~39 m resolution (only ~18% of cells are wet, and a
+  // building's exact footprint cell is very often 0 even with water all around it). So a building
+  // is considered flooded if modeled water REACHES it: we sample the footprint interior, its
+  // edge, and a thin ~40 m (1-cell) ring just outside, and flag it flooded if ANY sample is in
+  // water (taking the deepest). This matches "is there water at this building" and fixes the
+  // many-dry-buildings-in-obvious-water problem, while a building well away from any wet cell
+  // (no sample wet) correctly stays dry.
+  function buildingFloodDepth(f){
+    const ctr=fCentroid(f); if(!ctr)return 0;
+    let maxd=0;
+    const consider=v=>{if(v>maxd)maxd=v;};
+    consider(depthLL(ctr[0],ctr[1]));
+    try{
+      const ring=f.geometry.type==="MultiPolygon"?f.geometry.coordinates[0][0]:f.geometry.coordinates[0];
+      const step=Math.max(1,Math.floor(ring.length/16));
+      const cosL=Math.cos(ctr[0]*Math.PI/180);
+      const outDeg=0.00036; // ~40 m (one grid cell) outward, into the street/ground that carries water
+      for(let i=0;i<ring.length;i+=step){
+        const vlat=ring[i][1], vlng=ring[i][0];
+        consider(depthLL(vlat,vlng));                 // footprint edge
+        const dlat=vlat-ctr[0], dlng=vlng-ctr[1];
+        const len=Math.sqrt(dlat*dlat+(dlng*cosL)*(dlng*cosL))||1e-9;
+        const k=outDeg/len;
+        consider(depthLL(vlat+dlat*k, vlng+dlng*k));  // ~40 m beyond the edge
+        consider(depthLL(ctr[0]+dlat*0.5, ctr[1]+dlng*0.5)); // mid interior
+      }
+    }catch(e){}
+    return maxd>=0.10?maxd:0;
+  }
+  // loaded building footprints flooded (footprint actually in >=0.10 m) inside an area
   function buildingsFloodedInGeom(geom){
     let feats=[]; [bldFlood,bldView].forEach(gg=>{if(gg&&gg.features)feats=feats.concat(gg.features);});
     if(!feats.length)return null;
@@ -676,7 +853,7 @@
     feats.forEach(f=>{const id=f.properties&&f.properties.OBJECTID;
       if(id!=null){if(seen[id])return;seen[id]=1;}
       const ctr=fCentroid(f); if(!ctr||!pipGeom(geom,ctr[0],ctr[1]))return;
-      if(depthLL(ctr[0],ctr[1])>=0.10)n++;});
+      if(buildingFloodDepth(f)>=0.10)n++;});
     return n;
   }
   // selected infrastructure points flooded inside an area (only the types turned on)
@@ -711,7 +888,8 @@
   }
   function parcelsFloodedInArea(f,cb){
     const p=f.properties||(f.properties={});
-    const key=scenKey();
+    // same scale-aware key as floodStatsBlock so forecast reruns recompute parcels
+    const key=scenKey()+"@"+depthScale().toFixed(3);
     p._parc=p._parc||{};
     if(p._parc[key]){cb&&cb(p._parc[key]);return;}
     if(p._parcBusy)return; p._parcBusy=1;
@@ -740,12 +918,17 @@
   // flood-impact block shown in a neighborhood/subwatershed tooltip when Floodwater is on
   function floodStatsBlock(f){
     if(!show.flood)return "";
-    const key=scenKey(), p=f.properties||(f.properties={});
+    // cache key must include the forecast depth-scale so two forecasts that snap to the
+    // same design run but differ in rainfall don't reuse each other's stats
+    const key=scenKey()+"@"+depthScale().toFixed(3), p=f.properties||(f.properties={});
     p._ffs=p._ffs||{};
     let st=p._ffs[key]; if(st===undefined){st=computeAreaFlood(f.geometry);p._ffs[key]=st;}
     if(!st||st.tot===0)return "";
+    const hdr = MODE.cur==="forecast"
+      ? 'In a '+curRainIn().toFixed(1)+' in / '+curDurH()+'-hr forecast'
+      : 'In this '+S.rp+'-yr, '+S.dur+'-hr storm';
     let html='<div style="margin-top:5px;border-top:1px solid #e3e9ef;padding-top:4px">'+
-      '<b>In this '+S.rp+'-yr, '+S.dur+'-hr storm</b>'+
+      '<b>'+hdr+'</b>'+
       '<br>Area flooded: <b>'+st.pct.toFixed(1)+'%</b>';
     const b=buildingsFloodedInGeom(f.geometry);
     if(b!=null)html+='<br>Buildings flooded (loaded here): <b>'+b+'</b>';
@@ -821,6 +1004,9 @@
     }
   }
 
+  // registry of dynamic overlays so forecast focus changes can force them to redraw
+  const _dynLayers=[];
+  function redrawDynamicLayers(){_dynLayers.forEach(l=>{if(l._map&&l._fcGo)l._fcGo();});}
   // ---------- ArcGIS dynamic export-image overlay (renders any MapServer for the current view) ----------
   function esriDynamic(url,opts){
     const lay=L.imageOverlay("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -830,11 +1016,17 @@
     function go(){
       if(!lay._map)return;
       let b=map.getBounds();
-      if(opts.clamp){ // only ask the server for the beltway study area
-        if(!b.intersects(opts.clamp)){lay.setUrl(BLANK);return;}
+      // build the clamp: Beltway, intersected with the forecast focus circle's bbox when active
+      let clamp=opts.clamp;
+      const fb=focusBoundsLL();
+      if(fb){clamp=clamp?L.latLngBounds(
+        L.latLng(Math.max(clamp.getSouth(),fb.getSouth()),Math.max(clamp.getWest(),fb.getWest())),
+        L.latLng(Math.min(clamp.getNorth(),fb.getNorth()),Math.min(clamp.getEast(),fb.getEast()))):fb;}
+      if(clamp){ // only ask the server for the clamp area
+        if(!b.intersects(clamp)){lay.setUrl(BLANK);return;}
         b=L.latLngBounds(
-          L.latLng(Math.max(b.getSouth(),opts.clamp.getSouth()),Math.max(b.getWest(),opts.clamp.getWest())),
-          L.latLng(Math.min(b.getNorth(),opts.clamp.getNorth()),Math.min(b.getEast(),opts.clamp.getEast())));
+          L.latLng(Math.max(b.getSouth(),clamp.getSouth()),Math.max(b.getWest(),clamp.getWest())),
+          L.latLng(Math.min(b.getNorth(),clamp.getNorth()),Math.min(b.getEast(),clamp.getEast())));
       }
       const pTL=map.latLngToContainerPoint(b.getNorthWest()),pBR=map.latLngToContainerPoint(b.getSouthEast());
       const w=Math.max(1,Math.round(pBR.x-pTL.x)),h=Math.max(1,Math.round(pBR.y-pTL.y));
@@ -846,6 +1038,8 @@
         "&format=png32&transparent=true&f=image");
     }
     function sched(){if(t)clearTimeout(t);t=setTimeout(go,250);}
+    lay._fcGo=go;               // allow forecast focus changes to force a redraw
+    _dynLayers.push(lay);
     lay.on("add",()=>{go();map.on("moveend zoomend",sched);});
     lay.on("remove",()=>{map.off("moveend zoomend",sched);});
     return lay;
@@ -944,52 +1138,67 @@
 
   // ---------- streams (USGS NHD flowlines — same network as StreamStats) ----------
   // Drawn as clean vector lines (no flow-direction arrows, no gauge/structure points)
-  // and clipped to the Beltway boundary shapefile.
+  // and clipped to the Beltway boundary shapefile. Source: USGS NHD MapServer (the real
+  // USGS streams), NOT the StreamStats grid (which is a separate layer).
   const rStreams=L.canvas({pane:"streams"});
   const streamsLayer=L.layerGroup();
   let streamsData=null, streamsLoading=false;
-  // USGS NHD MapServer flowline layers (network + non-network) — the StreamStats stream network
+  // USGS NHD MapServer flowline layers (network + non-network connectors/artificial paths)
   const STREAM_LAYERS=[4,5,6];
   function streamUrl(layer,env){
     return "https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/"+layer+
       "/query?geometry="+env+"&geometryType=esriGeometryEnvelope&inSR=4326&outFields=GNIS_NAME"+
       "&outSR=4326&geometryPrecision=6&where=1%3D1&resultRecordCount=4000&f=geojson";}
-  // keep only the portion of each stream line that falls inside the Beltway polygon
+  // keep only the portion of each stream line inside the Beltway polygon AND (when a
+  // forecast focus is active) inside the selected focus circle
   function clipLineToBeltway(line){
     const out=[];let run=[];
     for(const pt of line){
-      if(inBeltway(pt[1],pt[0])){run.push([pt[1],pt[0]]);}
+      if(inBeltway(pt[1],pt[0])&&fcPass(pt[1],pt[0])){run.push([pt[1],pt[0]]);}
       else{if(run.length>1)out.push(run);run=[];}
     }
     if(run.length>1)out.push(run);
     return out;}
+  // Load the real USGS NHD flowlines for the whole Beltway in ONE query per layer, all layers
+  // in parallel (fast — matches the production tool). No tiling/retries, so it loads quickly.
   async function loadStreams(){
     if(streamsData||streamsLoading)return;streamsLoading=true;busy(true);
     const b=beltwayBounds;
     const env=[b.getWest(),b.getSouth(),b.getEast(),b.getNorth()].map(v=>v.toFixed(5)).join(",");
     const seen={},feats=[];
-    for(const lay of STREAM_LAYERS){
-      const g=await fetchGeo(streamUrl(lay,env));
-      if(g)for(const f of g.features){
+    try{
+      const results=await Promise.all(STREAM_LAYERS.map(lay=>fetchGeo(streamUrl(lay,env))));
+      results.forEach(g=>{if(g)for(const f of g.features){
         if(!f.geometry)continue;
         const id=JSON.stringify(f.geometry.coordinates&&f.geometry.coordinates[0]);
-        if(seen[id])continue;seen[id]=1;feats.push(f);}
-    }
+        if(seen[id])continue;seen[id]=1;feats.push(f);}});
+    }catch(e){}
     streamsLoading=false;busy(false);
     streamsData={type:"FeatureCollection",features:feats};
     renderStreams();
   }
+  // clip a lat/lng polyline to the Beltway (+ forecast focus) -> array of sub-polylines
+  function clipPolyLL(pts){
+    const out=[];let run=[];
+    for(const p of pts){
+      if(inBeltway(p[0],p[1])&&fcPass(p[0],p[1]))run.push(p);
+      else{if(run.length>1)out.push(run);run=[];}
+    }
+    if(run.length>1)out.push(run);
+    return out;
+  }
   function renderStreams(){
     streamsLayer.clearLayers();
     if(!show.streams||!streamsData)return;
+    // real USGS NHD flowlines, clipped to the Beltway (+ forecast focus)
     streamsData.features.forEach(f=>{
-      const nm=(f.properties&&(f.properties.GNIS_NAME||f.properties.gnis_name))||"Stream";
+      const nm=(f.properties&&(f.properties.GNIS_NAME||f.properties.NAME||f.properties.gnis_name))||"Stream";
       const lines=f.geometry.type==="MultiLineString"?f.geometry.coordinates:[f.geometry.coordinates];
       lines.forEach(line=>{
         if(!line||line.length<2)return;
         clipLineToBeltway(line).forEach(seg=>{
-          L.polyline(seg,{pane:"streams",renderer:rStreams,color:"#d8392b",weight:2.2,opacity:.95})
-            .bindTooltip("<b>"+nm+"</b><br>USGS NHD stream (StreamStats network)",{sticky:true})
+          L.polyline(seg,{pane:"streams",renderer:rStreams,color:"#d8392b",weight:1.8,opacity:.9})
+            .bindTooltip("<b>"+nm+"</b><br>USGS NHD stream",{sticky:true})
             .addTo(streamsLayer);});
       });
     });
@@ -997,7 +1206,7 @@
   function drawStreams(){
     if(show.streams){
       if(!map.hasLayer(streamsLayer))streamsLayer.addTo(map);
-      if(!streamsData)loadStreams();else renderStreams();
+      if(!streamsData)loadStreams(); else renderStreams();
     }else if(map.hasLayer(streamsLayer))map.removeLayer(streamsLayer);
   }
 
@@ -1011,8 +1220,10 @@
     if(typeof STREAMGRID_IMG==="undefined"){return;} // data/streamgrid.js not built
     if(show.streamGrid){
       if(!streamGridOverlay)
-        streamGridOverlay=L.imageOverlay(STREAMGRID_IMG,STREAMGRID_BOUNDS,
-          {opacity:.85,interactive:false,pane:"streams"});
+        // own pane (below the USGS stream LINES) so both layers can show at once, and
+        // ?v= busts the browser cache so the recolored (purple) PNG loads, not the old blue one
+        streamGridOverlay=L.imageOverlay(STREAMGRID_IMG+"?v=2purple",STREAMGRID_BOUNDS,
+          {opacity:.85,interactive:false,pane:"streamgrid"});
       if(!map.hasLayer(streamGridOverlay))streamGridOverlay.addTo(map);
     }else if(streamGridOverlay&&map.hasLayer(streamGridOverlay))map.removeLayer(streamGridOverlay);
   }
@@ -1120,38 +1331,56 @@
       if(typeof p[k]==="string"&&p[k].trim())return p[k].trim();
     for(const k in p)if(/name/i.test(k)&&typeof p[k]==="string"&&p[k].trim())return p[k].trim();
     return "";}
+  // Road passability classes by modeled flood depth (deepest = red):
+  //   green  = passable  (no flooding, depth < DRY)      -> "Dry or wet"
+  //   yellow = caution   (DRY <= depth < DEEP)           -> "Shallow / partial flooding"
+  //   red    = closed    (depth >= DEEP, the deepest)    -> "Deep - restricted / closed"
+  const DRY=0.10;   // m - below this the road is effectively not flooded (green)
+  const DEEP=1.00;  // m - 1 m or more of water = deep / impassable (red)
+  const RCOL={green:"#16a34a",yellow:"#d4a017",red:"#dc2626"};
+  function roadClassForDepth(d){ if(d>=DEEP)return "red"; if(d>=DRY)return "yellow"; return "green"; }
   function renderRoads(){
     roadLayer.clearLayers();roadWetCount=0;
     if(!show.roads){if(map.hasLayer(roadBase))map.removeLayer(roadBase);return;}
     if(!map.hasLayer(roadBase))roadBase.addTo(map);
     if(!show.flood)return; // no floodwater shown: every road keeps the normal base-map color
     const seen={},feats=[];
+    // in forecast mode with a focus, only draw roads near the selected area
+    const fClipR=(MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0);
     [roadFlood,roadView].forEach(g=>{if(g)for(const f of g.features){
       const id=(f.properties&&(f.properties.OBJECTID||f.properties.objectid))||JSON.stringify(f.geometry&&f.geometry.coordinates&&f.geometry.coordinates[0]);
-      if(seen[id])continue;seen[id]=1;feats.push(f);}});
+      if(seen[id])continue;seen[id]=1;
+      if(fClipR){const m=lineMid(f.geometry);if(!m||!inFocus(m[0],m[1]))continue;}
+      feats.push(f);}});
     if(!feats.length)return;
     const STEP=0.00025; // sample roughly every 25 m along the road
+    const LABEL={green:"Passable \u2014 no significant flooding",
+                 yellow:"Caution \u2014 shallow/partial flooding (under 1 m)",
+                 red:"Deep \u2014 restricted / closed (1 m or more)"};
     feats.forEach(f=>{
       const nm=roadName(f.properties)||"Road";
       const lines=f.geometry.type==="MultiLineString"?f.geometry.coordinates:[f.geometry.coordinates];
       lines.forEach(line=>{
         if(!line||line.length<2)return;
-        let run=[],maxd=0;
+        let run=[],cls=null,maxd=0;
         const flush=()=>{
-          if(run.length>1){
-            L.polyline(run,{pane:"road",renderer:rRoad,color:"#b91c1c",weight:3.6,dashArray:"5 4"})
-              .bindTooltip("<b>"+nm+"</b><br>Impassable — up to "+maxd.toFixed(2)+" m ("+(maxd*3.281).toFixed(1)+" ft) of water on this stretch",{sticky:true})
+          if(run.length>1&&cls){
+            const dashed=(cls==="red");
+            L.polyline(run,{pane:"road",renderer:rRoad,color:RCOL[cls],weight:cls==="green"?3:3.6,
+                            opacity:cls==="green"?.85:.95,dashArray:dashed?"5 4":null})
+              .bindTooltip("<b>"+nm+"</b><br>"+LABEL[cls]+" \u2014 up to "+maxd.toFixed(2)+" m ("+(maxd*3.281).toFixed(1)+" ft) of water",{sticky:true})
               .addTo(roadLayer);
-            roadWetCount++;}
-          run=[];maxd=0;};
+            if(cls==="red")roadWetCount++;}
+          run=[];cls=null;maxd=0;};
         for(let i=0;i<line.length-1;i++){
           const x1=line[i][0],y1=line[i][1],x2=line[i+1][0],y2=line[i+1][1];
           const n=Math.max(1,Math.ceil(Math.max(Math.abs(x2-x1),Math.abs(y2-y1))/STEP));
           for(let k=0;k<=n;k++){
             const lng=x1+(x2-x1)*k/n,lat=y1+(y2-y1)*k/n;
-            const d=depthMaxLL(lat,lng,1);
-            if(d>=BLOCK){run.push([lat,lng]);if(d>maxd)maxd=d;}
-            else flush();
+            const d=inFocus(lat,lng)?depthLL(lat,lng):0;  // exact cell -> matches water raster; focus clip
+            const c=roadClassForDepth(d);
+            if(c!==cls){flush();cls=c;}         // break the run when the class changes
+            run.push([lat,lng]); if(d>maxd)maxd=d;
           }
         }
         flush();
@@ -1200,20 +1429,234 @@
   const FEMA_BLAB={sev:"In FEMA 100-year zone (1% annual chance)",
                    mod:"In FEMA 500-year zone (0.2% annual chance)",
                    floodway:"In FEMA regulatory floodway"};
+  // ---------- building detail (stories / year / use + basement + basement-flood risk) ----------
+  // pulled on demand from MD PropertyData parcel points; INDICATIVE estimates, labeled as such.
+  const _bldInfoCache={};
+  async function fetchBuildingInfo(lat,lng){
+    const key=lat.toFixed(5)+","+lng.toFixed(5);
+    if(_bldInfoCache[key]!==undefined)return _bldInfoCache[key];
+    const d=0.00035, env=[lng-d,lat-d,lng+d,lat+d].join(",");
+    const u="https://mdgeodata.md.gov/imap/rest/services/PlanningCadastre/MD_PropertyData/MapServer/0/query?"+
+      "geometry="+encodeURIComponent(env)+"&geometryType=esriGeometryEnvelope&inSR=4326&outSR=4326"+
+      "&spatialRel=esriSpatialRelIntersects&outFields=RESITYP,DESCLU,YEARBLT,SQFTSTRC,BLDG_STORY,BLDG_UNITS,STRUCNST"+
+      "&returnGeometry=false&f=json&resultRecordCount=1";
+    try{const j=await fetch(u).then(r=>r.json());
+      const a=(j.features&&j.features[0])?j.features[0].attributes:null;
+      _bldInfoCache[key]=a; return a;
+    }catch(e){_bldInfoCache[key]=null; return null;}
+  }
+  // basement presence is not in public data -> indicative guess from age/use (Baltimore
+  // rowhouses & older homes very commonly have basements)
+  function basementGuess(a){
+    if(!a)return {likely:null,txt:"unknown (no parcel record)"};
+    const yr=+a.YEARBLT||0, use=String(a.DESCLU||"").toLowerCase(), typ=String(a.RESITYP||"").toUpperCase();
+    const resid=/resid|apart|dwell|townhouse|row|condominium/.test(use)||["SF","TH","AP","DU","CN"].includes(typ);
+    if(resid&&yr>0&&yr<1980)return {likely:true,txt:"likely YES (older residential \u2014 typical for Baltimore)"};
+    if(resid)return {likely:"maybe",txt:"possible (residential)"};
+    // clearly non-residential uses (commercial/industrial on slabs) usually have NO basement
+    if(/commercial|industrial|warehouse/.test(use))return {likely:false,txt:"unlikely (commercial/industrial \u2014 usually slab, no basement)"};
+    return {likely:"maybe",txt:"unknown (non-residential or no data)"};
+  }
+  // nearest mapped USGS NHD stream (miles) from the local baked flowlines (STREAMLINES) or the
+  // live-loaded network; returns null if neither is available (caller falls back to a live fetch)
+  function nearestStreamLoaded(lat,lng){
+    const cosL=Math.cos(lat*Math.PI/180); let best=Infinity, nm="";
+    if(typeof STREAMLINES!=="undefined"&&STREAMLINES.length){
+      for(const s of STREAMLINES){const pts=s.pts||s, snm=s.nm||"";
+        for(const p of pts){const dx=(p[1]-lng)*cosL, dy=p[0]-lat, mi=Math.sqrt(dx*dx+dy*dy)*69;
+          if(mi<best){best=mi;nm=snm;}}}
+    }else if(typeof streamsData!=="undefined"&&streamsData&&streamsData.features){
+      streamsData.features.forEach(f=>{if(!f.geometry)return;
+        const lines=f.geometry.type==="MultiLineString"?f.geometry.coordinates:[f.geometry.coordinates];
+        lines.forEach(line=>line.forEach(pt=>{
+          const dx=(pt[0]-lng)*cosL, dy=pt[1]-lat, mi=Math.sqrt(dx*dx+dy*dy)*69;
+          if(mi<best){best=mi;nm=(f.properties&&(f.properties.GNIS_NAME||f.properties.gnis_name))||"";}}));});
+    }
+    return isFinite(best)?{mi:best,name:nm}:null;
+  }
+  // nearest StreamStats stream-cell (miles) from the baked cell list (includes buried/piped
+  // channels the NHD flowlines may miss). Returns Infinity if the list isn't loaded/empty.
+  function nearestStreamStatsMi(lat,lng){
+    if(typeof STREAMCELLS==="undefined"||!STREAMCELLS.length)return Infinity;
+    const cosL=Math.cos(lat*Math.PI/180); let best=Infinity;
+    for(let i=0;i<STREAMCELLS.length;i++){
+      const dx=(STREAMCELLS[i][1]-lng)*cosL, dy=STREAMCELLS[i][0]-lat;
+      const mi=Math.sqrt(dx*dx+dy*dy)*69;
+      if(mi<best)best=mi;
+    }
+    return best;
+  }
+  // on-demand nearest stream. Combines (a) USGS NHD flowlines (loaded layer or a small live
+  // fetch) AND (b) the StreamStats stream-cell grid, returning whichever is closer + its source.
+  const _streamNearCache={};
+  async function nearestStreamMi(lat,lng){
+    const ss=nearestStreamStatsMi(lat,lng);                 // StreamStats grid distance (local)
+    // NHD distance: prefer the already-loaded network, else a small live fetch
+    let nhd=Infinity, nhdName="";
+    const loaded=nearestStreamLoaded(lat,lng);
+    if(loaded){nhd=loaded.mi;nhdName=loaded.name;}
+    else{
+      const key=lat.toFixed(3)+","+lng.toFixed(3);
+      if(_streamNearCache[key]!==undefined){const c=_streamNearCache[key];nhd=c.mi==null?Infinity:c.mi;nhdName=c.name||"";}
+      else{
+        const cosL=Math.cos(lat*Math.PI/180), d=0.01;
+        const env=[lng-d,lat-d,lng+d,lat+d].join(",");
+        const u="https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/6/query?geometry="+env+
+          "&geometryType=esriGeometryEnvelope&inSR=4326&outFields=GNIS_NAME&outSR=4326&geometryPrecision=6&f=geojson&resultRecordCount=200";
+        try{
+          const g=await fetch(u).then(r=>r.json());
+          let best=Infinity,nm="";
+          (g&&g.features||[]).forEach(f=>{if(!f.geometry)return;
+            const lines=f.geometry.type==="MultiLineString"?f.geometry.coordinates:[f.geometry.coordinates];
+            lines.forEach(line=>line.forEach(pt=>{
+              const dx=(pt[0]-lng)*cosL, dy=pt[1]-lat, mi=Math.sqrt(dx*dx+dy*dy)*69;
+              if(mi<best){best=mi;nm=(f.properties&&(f.properties.GNIS_NAME||f.properties.gnis_name))||"";}}));});
+          _streamNearCache[key]={mi:isFinite(best)?best:null,name:nm};
+          nhd=isFinite(best)?best:Infinity; nhdName=nm;
+        }catch(e){_streamNearCache[key]={mi:null,name:""};}
+      }
+    }
+    // combine: closest of NHD vs StreamStats
+    let mi=Math.min(nhd,ss), src="", name="";
+    if(!isFinite(mi))return {mi:null,name:"",src:"none"};
+    if(ss<=nhd){src="StreamStats grid";name=nhdName&&Math.abs(nhd-ss)<0.03?nhdName:"";}
+    else{src="USGS NHD";name=nhdName;}
+    return {mi,name,src};
+  }
+  // ----- elevation (m) via USGS EPQS, cached; used for the "how high the house sits" factor -----
+  const _elevCache={};
+  async function elevationM(lat,lng){
+    const key=lat.toFixed(5)+","+lng.toFixed(5);
+    if(_elevCache[key]!==undefined)return _elevCache[key];
+    try{
+      const u="https://epqs.nationalmap.gov/v1/json?x="+lng+"&y="+lat+"&units=Meters&wkid=4326";
+      const j=await fetch(u).then(r=>r.json());
+      let v=j&&j.value; v=(v==null||v==="")?null:+v;
+      _elevCache[key]=v; return v;
+    }catch(e){_elevCache[key]=null; return null;}
+  }
+  // lowest nearby ground elevation (m) sampled on a small ring around the house — approximates
+  // the street/low point water would pond at; house minus this = the home's freeboard.
+  async function lowNearbyElevM(lat,lng){
+    const d=0.0006; // ~65 m ring
+    const pts=[[lat+d,lng],[lat-d,lng],[lat,lng+d],[lat,lng-d]];
+    const vals=await Promise.all(pts.map(p=>elevationM(p[0],p[1])));
+    const ok=vals.filter(v=>v!=null);
+    return ok.length?Math.min.apply(null,ok):null;
+  }
+  // Combined basement-flood risk: surface water on the street + home freeboard (elevation above
+  // the local low point) + stream proximity + basement presence. Baltimore rowhomes often sit
+  // raised, so even a flooded street may not reach the basement -> freeboard lowers the risk.
+  async function basementRisk(lat,lng,depthM,bg){
+    const inch=depthM*39.3701;
+    const [homeEl,lowEl,stream]=await Promise.all([elevationM(lat,lng),lowNearbyElevM(lat,lng),nearestStreamMi(lat,lng)]);
+    let freeboardFt=null;
+    if(homeEl!=null&&lowEl!=null)freeboardFt=(homeEl-lowEl)*3.281; // how high the house sits vs the low point
+    const streamMi=(stream&&stream.mi!=null)?stream.mi:null;      // null = unknown / none within ~1 km
+    const streamM=(streamMi!=null)?streamMi*1609.34:null;         // metres to nearest stream
+    const nearStream=(streamM!=null&&streamM<=500);              // within the 500 m risk band
+    // base score from street surface water
+    let score=0;
+    if(inch>=12)score=3; else if(inch>=6)score=2; else if(inch>=2)score=1;
+    // STREAM PROXIMITY (0-500 m) contributes on its OWN (buried/piped channels + high
+    // groundwater can flood a basement even without ponding on the street). Graded by distance:
+    if(streamM!=null){
+      if(streamM<=100)score+=2;        // right on/over a stream or buried channel
+      else if(streamM<=250)score+=1.5;
+      else if(streamM<=500)score+=1;   // still within the elevated-risk band
+    }
+    // elevation relief: a home sitting well above the local low point sheds surface water
+    if(freeboardFt!=null){
+      if(freeboardFt>=3)score-=2;               // clearly raised (typical raised rowhome stoop)
+      else if(freeboardFt>=1.5)score-=1;
+      else if(freeboardFt<=0.3)score+=0.5;      // at/below street grade -> water pools to the door
+    }
+    if(bg&&bg.likely===true)score+=0.5;         // a basement exists to flood
+    let risk,rcol,na=false;
+    // NO BASEMENT -> basement flooding can't happen here regardless of street water
+    if(bg&&bg.likely===false){
+      risk="N/A"; rcol="#64748b"; na=true;
+    } else {
+      if(score>=3){risk="High";rcol="#dc2626";}
+      else if(score>=1.5){risk="Moderate";rcol="#d4a017";}
+      else {risk="Low";rcol="#16a34a";}
+    }
+    return {risk,rcol,na,inch,freeboardFt,streamMi,streamM,streamName:(stream&&stream.name)||"",
+            streamSrc:(stream&&stream.src)||"",nearStream,homeEl,lowEl};
+  }
+  // building popup HTML: flood depth + stories/year/use + basement + basement-flood risk
+  async function buildingPopupHTML(lat,lng,depthM){
+    const inch=depthM*39.3701;
+    const a=await fetchBuildingInfo(lat,lng);
+    const bg=basementGuess(a);
+    const br=await basementRisk(lat,lng,depthM,bg);   // elevation + stream + surface water
+    let h='<div style="min-width:220px"><b>Building</b>';
+    h+='<div style="margin:3px 0"><b>Street flood depth here: </b>'+
+      (depthM>=0.10?('<span style="color:#08519c;font-weight:700">'+depthM.toFixed(2)+' m / '+inch.toFixed(1)+' in</span>')
+                  :'<span style="color:#16a34a">essentially dry</span>')+'</div>';
+    h+='<div style="margin-top:4px;padding-top:4px;border-top:1px solid #e2e8f0">';
+    if(a){
+      const st=(a.BLDG_STORY!=null&&a.BLDG_STORY!=="")?a.BLDG_STORY:"\u2014";
+      h+='Stories: <b>'+st+'</b>'+(a.BLDG_UNITS?(" \u00b7 units: "+a.BLDG_UNITS):"")+'<br>';
+      if(a.YEARBLT&&+a.YEARBLT>0)h+='Year built: '+a.YEARBLT+'<br>';
+      if(a.DESCLU)h+='Use: '+a.DESCLU+'<br>';
+    }else{h+='No parcel record found at this point.<br>';}
+    h+='Basement: <b>'+bg.txt+'</b></div>';
+    // basement-flood risk + WHY (freeboard / stream / surface water)
+    h+='<div style="margin-top:4px;padding-top:4px;border-top:1px solid #e2e8f0">';
+    h+='<b>Basement-flood risk: </b><span style="display:inline-block;padding:1px 7px;border-radius:9px;color:#fff;font-weight:700;background:'+br.rcol+'">'+br.risk+'</span>';
+    if(br.na){
+      // no basement -> basement flooding doesn't apply (street may still flood around it)
+      h+='<div style="color:#64748b;font-size:11px;margin-top:2px">This building likely has <b>no basement</b>, so basement flooding does not apply'+
+         (inch>=6?' \u2014 but the street around it floods, which can still affect ground-floor entry.':'.')+'</div>';
+    } else {
+      // how high the house sits relative to the local low point
+      if(br.freeboardFt!=null){
+        if(br.freeboardFt>=1.5)
+          h+='<div style="color:#16a34a;font-size:11px;margin-top:2px">\u25b2 Sits about <b>'+br.freeboardFt.toFixed(1)+' ft above</b> the nearby low point \u2014 street water is less likely to reach the basement (typical raised Baltimore rowhome).</div>';
+        else if(br.freeboardFt<=0.3)
+          h+='<div style="color:#b45309;font-size:11px;margin-top:2px">\u25bc Sits about at street grade (\u2248'+br.freeboardFt.toFixed(1)+' ft) \u2014 surface water can pond to the door/basement.</div>';
+        else
+          h+='<div style="color:#64748b;font-size:11px;margin-top:2px">Sits \u2248'+br.freeboardFt.toFixed(1)+' ft above the nearby low point.</div>';
+      }
+      // stream proximity (0-500 m risk band) — nearest of USGS NHD streams & the StreamStats
+      // grid (the grid includes buried/piped channels the surface streams map may omit)
+      if(br.streamM!=null){
+        const m=Math.round(br.streamM);
+        const srcTxt=br.streamSrc?(" \u00b7 "+br.streamSrc):"";
+        h+='<div style="font-size:11px;color:'+(br.nearStream?"#b45309":"#64748b")+';margin-top:2px">Nearest stream / buried channel: <b>'+m+' m</b>'+(br.streamName?(" ("+br.streamName+")"):"")+srcTxt+
+           (br.nearStream?' \u2014 within 500 m: stream backwater / high groundwater can flood a basement even without street ponding.':' \u2014 beyond the 500 m stream-risk band.')+'</div>';
+      } else {
+        h+='<div style="font-size:11px;color:#94a3b8;margin-top:2px">No mapped stream or buried channel within ~1 km.</div>';
+      }
+      // entry rule-of-thumb from surface depth
+      if(inch>=36)h+='<div style="font-size:11px;color:#5d6b78;margin-top:2px">Water &gt;3 ft could reach first-floor windows.</div>';
+      else if(inch>=6)h+='<div style="font-size:11px;color:#5d6b78;margin-top:2px">Water &gt;6 in can enter at doorways/thresholds.</div>';
+    }
+    h+='</div>';
+    h+='<div style="margin-top:4px;font-size:10px;color:#94a3b8">Risk blends modeled street water, home elevation (USGS 3DEP), stream proximity (USGS NHD + StreamStats grid) and likely basement presence. Indicative estimate from public data, not engineering-grade.</div></div>';
+    return h;
+  }
+
   function renderBld(){
     bldgLayer.clearLayers();
     if(!show.bldg){if(map.hasLayer(bldgBase))map.removeLayer(bldgBase);updateBldgUI(null);return;}
     if(!map.hasLayer(bldgBase))bldgBase.addTo(map);
     const seen={},feats=[];
+    // in forecast mode with a focus, only draw buildings INSIDE the selected area
+    const fClip=(MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0);
     [bldFlood,bldView].forEach(g=>{if(g)for(const f of g.features){
       const id=f.properties&&f.properties.OBJECTID;
-      if(id!=null&&seen[id])continue;if(id!=null)seen[id]=1;feats.push(f);}});
+      if(id!=null&&seen[id])continue;if(id!=null)seen[id]=1;
+      if(fClip){const ct=fCentroid(f);if(!ct||!inFocus(ct[0],ct[1]))continue;}
+      feats.push(f);}});
     if(!feats.length){updateBldgUI(null);return;}
     const c={minor:0,mod:0,sev:0,tot:0};
     // classify a building: modeled floodwater depth first, otherwise FEMA hazard zone
     function classify(f){
       const ctr=fCentroid(f);if(!ctr)return {cat:null};
-      const d=show.flood?depthLL(ctr[0],ctr[1]):0;  // exact cell (no window) -> no over-marking
+      // flooded only if the footprint itself sits in water (shared strict test) — no over-marking
+      const d=(show.flood&&inFocus(ctr[0],ctr[1]))?buildingFloodDepth(f):0;
       const dcat=show.flood?bCat(d):null;
       return {ctr,d,dcat};
     }
@@ -1226,8 +1669,21 @@
         return {color:"#7d8b99",weight:.5,fillColor:"#9aa7b3",fillOpacity:.35};},
       onEachFeature:(f,l)=>{const r=f.__cls||{};
         let tip="Building footprint (not flooded in this scenario)";
-        if(r.dcat)tip=`<b>${BLAB[r.dcat]}</b><br>${r.d.toFixed(2)} m · ${(r.d*3.281).toFixed(1)} ft of water<br><i>Click to see this depth</i>`;
+        if(r.dcat)tip=`<b>${BLAB[r.dcat]}</b><br>${r.d.toFixed(2)} m · ${(r.d*3.281).toFixed(1)} ft of water<br><i>Click for building details + basement risk</i>`;
+        else tip+="<br><i>Click for building details + basement risk</i>";
         l.bindTooltip(tip,{sticky:true});
+        // bind the popup up-front (reliable on the canvas renderer), fill it on open
+        l.bindPopup("Loading building details\u2026",{maxWidth:270});
+        l.on("popupopen",(ev)=>{
+          if(typeof dismissBldgHint==="function")dismissBldgHint();  // user found the feature
+          const ctr=r.ctr||fCentroid(f); if(!ctr){l.setPopupContent("No location for this building.");return;}
+          const dep=r.d!=null?r.d:(show.flood?depthLL(ctr[0],ctr[1]):0);
+          const pop=ev.popup;
+          buildingPopupHTML(ctr[0],ctr[1],dep)
+            .then(html=>{pop.setContent(html);})
+            .catch(e=>{pop.setContent('<b>Building</b><br>Street flood depth: '+(dep*39.3701).toFixed(1)+' in.<br>'+
+              '<span style="color:#b45309">Could not load full building details (needs internet for parcel + elevation data).</span>');});
+        });
         }
     }).addTo(bldgLayer);
     updateBldgUI(show.flood?c:null);
@@ -1263,6 +1719,7 @@
     LIVE[kind].features.forEach(f=>{
       if(!f.geometry||f.geometry.type!=="Point")return;
       const [lng,lat]=f.geometry.coordinates;
+      if(!fcPass(lat,lng))return;   // forecast focus: only within the selected area
       L.circleMarker([lat,lng],{radius:3.5,color:col,weight:1,fillColor:col,fillOpacity:.75})
         .bindTooltip(`<b>${label} (${(f.properties&&f.properties._yr)||""})</b>${f.properties&&f.properties.Address?"<br>"+f.properties.Address:""}`,{sticky:true})
         .addTo(lay);});
@@ -1305,7 +1762,7 @@
       if(!inBeltway(lat,lng))return; // clip to Beltway boundary
       n++;
       const nm=firstName(f.properties)||"Bus stop";
-      const d=show.flood?depthLL(lat,lng):0;
+      const d=(show.flood&&inFocus(lat,lng))?depthLL(lat,lng):0;  // forecast focus clip
       L.circleMarker([lat,lng],{radius:4,color:"#fff",weight:1.2,fillColor:d>=0.1?"#d8392b":"#0f766e",fillOpacity:.9})
         .bindTooltip(`<b>${nm}</b><br>MTA bus stop`+(d>=0.1?`<br>Flooded in this scenario (${d.toFixed(2)} m)`:""),{sticky:true})
         .addTo(busLayer);});
@@ -1324,7 +1781,7 @@
     const src=infraData(),out=[];
     ["fire","police","hosp"].forEach(t=>{(src[t]||[]).forEach(s=>{
       if(!inBeltway(s.lat,s.lng))return; // keep only facilities inside the Beltway boundary
-      const d=show.flood?depthMaxLL(s.lat,s.lng,1):0;
+      const d=(show.flood&&inFocus(s.lat,s.lng))?depthLL(s.lat,s.lng):0;  // exact cell -> matches water; focus clip
       out.push({name:s.name,lbl:facTitle(t,s),type:t,depth:d,flooded:show.flood&&d>=0.10});});});
     return out;}
   function drawVectors(A){
@@ -1335,7 +1792,7 @@
         (src[t]||[]).forEach(s=>{
           if(!inBeltway(s.lat,s.lng))return; // clip all infrastructure to the Beltway boundary
           const io=inBox(s.lat,s.lng);
-          const d=show.flood?depthMaxLL(s.lat,s.lng,1):0;
+          const d=(show.flood&&inFocus(s.lat,s.lng))?depthLL(s.lat,s.lng):0;  // exact cell -> matches water; focus clip
           const wet=show.flood&&d>=0.10;
           const col=wet?"#d8392b":"#34618a";
           const icon=L.divIcon({className:"",iconSize:[24,24],iconAnchor:[12,12],
@@ -1354,10 +1811,38 @@
     fetchBus();
   }
 
+  let _lastFocusSig=null;
   function updateFlood(){
     if(show.flood){floodOverlay.setUrl(floodImgUrl());if(!map.hasLayer(floodOverlay))floodOverlay.addTo(map);}
     else if(map.hasLayer(floodOverlay))map.removeLayer(floodOverlay);
     renderBld();renderRoads();
+    drawFocusView();   // forecast focus spotlight + ring (no-op in design mode / Beltway)
+    // when the forecast focus changes, re-clip the server rasters (streams/landcover/soil/
+    // FEMA/roads/buildings dynamic overlays) AND the point layers (reports / 311 / live
+    // conditions) to the new area so nothing outside the selected region is shown
+    const fsig=focusActive()?(FC.lat.toFixed(4)+","+FC.lng.toFixed(4)+","+FC.rad):(MODE.cur);
+    if(fsig!==_lastFocusSig){_lastFocusSig=fsig;redrawDynamicLayers();redrawPointLayers();}
+    // historical-likelihood shading depends on the current RAINFALL, so refresh it whenever
+    // the flood scenario updates (design storm change or forecast "Show flood results")
+    if(show.hist)drawHist();
+  }
+  // redraw the currently-visible report / live-condition point layers (they re-apply the
+  // forecast focus filter on each draw)
+  function redrawPointLayers(){
+    if(show.fl311)draw311("fl311");
+    if(show.wb311)draw311("wb311");
+    if(show.reports)drawReports();
+    if(show.social)drawSocial();
+    if(show.mycoast)drawMyCoast();
+    if(show.closures)drawClosures();
+    if(show.cameras)drawCameras();
+    if(show.weather)drawWeather();
+    if(show.usgs)drawUsgs();
+    if(show.noaa)drawNoaa();
+    if(show.claims)drawClaims();
+    if(show.hist)drawHist();           // re-shade historical likelihood for new rainfall/focus
+    if(show.streams)renderStreams();   // re-clip stream lines to the focus
+    if(show.streamGrid)drawStreamGrid();
   }
 
   // recompute just the top briefing sentence + stat cards from the CURRENT loaded
@@ -1385,7 +1870,7 @@
   }
   function updateBriefing(){
     const A=lastA||analyze();
-    const rin=RAIN[S.rp][S.dur];
+    const rin=curRainIn();
     const fac=facilityStatus(A);
     const stHit=fac.filter(s=>s.flooded).length;
     const bldF=lastBC?(lastBC.sev+lastBC.mod+lastBC.minor):0;
@@ -1400,8 +1885,11 @@
         msg+=`<div class="wsnote">Subwatersheds in the study area: ${SUBWS.features.map(x=>x.properties.name).join(", ")}.</div>`;
       sentEl.innerHTML=msg; statsEl.innerHTML=""; return;
     }
+    const stormTxt = MODE.cur==="forecast"
+      ? `A forecast of <b>${(+rin).toFixed(1)} inches</b> of rain over <b>${curDurH()} hour${curDurH()===1?"":"s"}</b> (pluvial / rain-on-grid, nearest CityCAT run: ${fcNearest().rp}-yr ${FC.dur}-hr ${fcNearest().base} in)`
+      : `A <b>${S.rp}-year, ${S.dur}-hour</b> storm (about <b>${rin} inches</b> of rain, CityCAT model)`;
     sentEl.innerHTML=
-      `A <b>${S.rp}-year, ${S.dur}-hour</b> storm (about <b>${rin} inches</b> of rain, CityCAT model) floods `+
+      `${stormTxt} floods `+
       `<b>${bldF.toLocaleString()}</b> of the loaded buildings, makes <b>${roadWetCount}</b> road ${roadWetCount===1?"stretch":"stretches"} impassable`+
       (busImp!=null?`, affects <b>${busImp}</b> MTA bus ${busImp===1?"stop":"stops"}`:``)+
       `, and floods <b>${stHit}</b> of ${fac.length} emergency facilities.`;
@@ -1410,15 +1898,25 @@
       stat(roadWetCount,"roads impassable",roadWetCount?"alert":"good")+
       stat(busImp==null?"…":busImp,"bus stops affected",busImp?"alert":"good")+
       stat(stHit+" / "+fac.length,"facilities flooded",stHit?"alert":"good");
+    // in forecast mode with a focus, add a line about the spotlighted area
+    if(MODE.cur==="forecast"&&FC.lat!=null&&FC.rad>0){
+      const facHere=fac.filter(s=>inFocus(s.lat,s.lng)).length;
+      const facHit=fac.filter(s=>s.flooded&&inFocus(s.lat,s.lng)).length;
+      sentEl.innerHTML+=`<div class="wsnote">Focused ${fcFocusText()}${FC._name?` (${FC._name})`:""}: `+
+        `${facHit} of ${facHere} emergency ${facHere===1?"facility":"facilities"} flooded here. `+
+        `Everything outside the circle is dimmed on the map.</div>`;
+    }
   }
 
   // ---------- refresh ----------
   function refresh(){
     const A=analyze();lastA=A;const base=analyze("base");
-    const rin=RAIN[S.rp][S.dur];
+    const rin=curRainIn();
     const ri=document.getElementById("rainInfo");
-    ri.textContent="≈ "+rin+" in of rain";
+    ri.textContent="≈ "+(+rin).toFixed(1)+" in of rain";
     ri.title=`Design rainfall (NOAA Atlas 14, Baltimore):\n10-yr: ${RAIN[10][1]} in / 1 hr · ${RAIN[10][24]} in / 24 hr\n100-yr: ${RAIN[100][1]} in / 1 hr · ${RAIN[100][24]} in / 24 hr`;
+    // keep the forecast "nearest run" note current
+    if(MODE.cur==="forecast")updateForecastNote();
     // draw the flood + recolor buildings/roads FIRST so the counts are real
     updateFlood();
     updateBriefing();
@@ -1470,7 +1968,7 @@
   const REP=(typeof FLOOD_REPORTS!=="undefined")?FLOOD_REPORTS:[];
   const SOC=(typeof SOCIAL_REPORTS!=="undefined")?SOCIAL_REPORTS:[];
   const YT =(typeof YOUTUBE_REPORTS!=="undefined")?YOUTUBE_REPORTS:[];
-  const MYC=(typeof MYCOAST_REPORTS!=="undefined")?MYCOAST_REPORTS:[];
+  let MYC=(typeof MYCOAST_REPORTS!=="undefined")?MYCOAST_REPORTS.slice():[]; // baked fallback; refreshed live
   const NEWS=(typeof NEWS_REPORTS!=="undefined")?NEWS_REPORTS:[];
   const RCL=(typeof ROADCLOSURE_REPORTS!=="undefined")?ROADCLOSURE_REPORTS:[];
 
@@ -1582,7 +2080,9 @@
     const evt=r.event?("<br>"+r.event):(r.when?("<br>"+r.when):"");
     const src="<br><span style=\"color:#5d6b78\">"+(r.source||"Flood report")+"</span>";
     let html="<b>"+(r.name||"Flood report")+"</b>"+evt+src;
-    if(r.reportType)html+="<br>"+r.reportType;
+    if(r.floodClass)html+='<br><span class="floodtag floodtag-'+r.floodClass+'">'+(r.floodClass==="coastal"?"Coastal / high-tide flooding":"Inland (rainfall) flooding")+'</span>';
+    else if(r.reportType)html+="<br>"+r.reportType;
+    if(r.rainIn!=null)html+='<br><span style="color:#2563eb">\u2614 '+r.rainIn+' in. of rain in the 24 h before this report</span>';
     if(n){
       html+='<div class="repthumbwrap">';
       html+='<img class="repthumb" src="'+imgs[0]+'" onerror="this.style.display=\'none\'">';
@@ -1609,20 +2109,391 @@
     repLayer.clearLayers();
     if(!show.reports){if(map.hasLayer(repLayer))map.removeLayer(repLayer);return;}
     if(!map.hasLayer(repLayer))repLayer.addTo(map);
-    REP.forEach(r=>{repMarker(r,"#c026d3").addTo(repLayer);});
+    REP.forEach(r=>{if(!fcPass(r.lat,r.lng))return;repMarker(r,"#c026d3").addTo(repLayer);});
   }
   function drawSocial(){
     socLayer.clearLayers();
     if(!show.social){if(map.hasLayer(socLayer))map.removeLayer(socLayer);return;}
     if(!map.hasLayer(socLayer))socLayer.addTo(map);
-    SOC.forEach(r=>{repMarker(r,"#0891b2").addTo(socLayer);});
-    YT.forEach(r=>{repMarker(r,"#0891b2").addTo(socLayer);});
+    SOC.forEach(r=>{if(!fcPass(r.lat,r.lng))return;repMarker(r,"#0891b2").addTo(socLayer);});
+    YT.forEach(r=>{if(!fcPass(r.lat,r.lng))return;repMarker(r,"#0891b2").addTo(socLayer);});
+  }
+  // MyCoast live refresh: pull the current reports straight from MyCoast MD (CORS-enabled)
+  // so new reports appear automatically; fall back to the baked MYCOAST_REPORTS on failure.
+  let mycTried=false;
+  const MYC_BASE="https://services1.arcgis.com/tikbh7xC3WJpzTz6/arcgis/rest/services/currentFL_viewMD/FeatureServer/0/query";
+  const MYC_BBOX="-76.80,39.18,-76.45,39.46";
+  function mycClass(rt){rt=String(rt||"");
+    if(rt==="High Tide Flooding"||rt==="Coastal Storm Damage"||rt==="King Tide")return "coastal";
+    if(rt==="Storm Reporter")return "inland"; return null;}
+  async function refreshMyCoastLive(){
+    if(mycTried)return; mycTried=true;
+    try{
+      busy(true);
+      let feats=[],off=0;
+      for(let page=0;page<6;page++){
+        const u=MYC_BASE+"?where=1%3D1&geometry="+encodeURIComponent(MYC_BBOX)+
+          "&geometryType=esriGeometryEnvelope&inSR=4326&outSR=4326&spatialRel=esriSpatialRelIntersects"+
+          "&outFields=*&f=json&resultRecordCount=1000&resultOffset="+off;
+        const d=await fetch(u).then(r=>r.json());
+        const fs=(d&&d.features)||[]; feats=feats.concat(fs);
+        if(fs.length<1000)break; off+=1000;
+      }
+      busy(false);
+      const out=[],seen={};
+      feats.forEach(f=>{const a=f.attributes||{};const cls=mycClass(a.Report_Type);if(!cls)return;
+        let lat=a.Latitude,lng=a.Longitude; if(lat==null||lng==null)return; lat=+lat;lng=+lng;
+        if(!(lat>=39.18&&lat<=39.46&&lng>=-76.80&&lng<=-76.45))return;
+        const key=lat.toFixed(5)+","+lng.toFixed(5)+","+(a.Date||"");if(seen[key])return;seen[key]=1;
+        const imgs=String(a.ImageUrls||"").split("|").filter(s=>/^http/.test(s)).map(s=>s.replace(/-\d{2,4}x\d{2,4}(?=\.\w+$)/,""));
+        const rec={name:a.Title||"MyCoast report",lat:+lat.toFixed(6),lng:+lng.toFixed(6),
+          source:"MyCoast citizen report (mycoast.org/md)",reportType:String(a.Report_Type||""),floodClass:cls,
+          when:(typeof a.Date==="number")?new Date(a.Date).toISOString().slice(0,10):"",images:imgs,url:a.Report_URL||""};
+        if(typeof a.Precipitation24h==="number"&&a.Precipitation24h>0)rec.rainIn=Math.round(a.Precipitation24h*100)/100;
+        out.push(rec);});
+      if(out.length){MYC=out;}   // use fresh data if we got any
+    }catch(e){busy(false);/* keep baked fallback */}
+    if(show.mycoast)drawMyCoast();
   }
   function drawMyCoast(){
     mycLayer.clearLayers();
+    const sub=document.getElementById("mycSubs");if(sub)sub.style.display=show.mycoast?"block":"none";
     if(!show.mycoast){if(map.hasLayer(mycLayer))map.removeLayer(mycLayer);return;}
     if(!map.hasLayer(mycLayer))mycLayer.addTo(map);
-    MYC.forEach(r=>{repMarker(r,"#059669").addTo(mycLayer);});
+    if(!mycTried){refreshMyCoastLive();}   // auto-update from MyCoast the first time the layer is on
+    // coastal/high-tide = blue, inland/rainfall = orange
+    MYC.forEach(r=>{if(!fcPass(r.lat,r.lng))return;const col=(r.floodClass==="coastal")?"#2563eb":(r.floodClass==="inland")?"#d97706":"#059669";
+      repMarker(r,col).addTo(mycLayer);});
+  }
+  // ---------- live traffic cameras (MDOT CHART) ----------
+  // time helper for "live" labels
+  function agoLabel(ms){
+    if(!ms)return "";
+    const d=Date.now()-ms;
+    if(d<0)return "just now";
+    const mn=Math.round(d/60000);
+    if(mn<1)return "just now";
+    if(mn<60)return mn+" min ago";
+    const hr=Math.round(mn/60); if(hr<24)return hr+" h ago";
+    return Math.round(hr/24)+" d ago";
+  }
+  function stamp(ms){
+    if(!ms)return "";
+    try{return new Date(ms).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"});}catch(e){return "";}
+  }
+  const camLayer=L.layerGroup();
+  let CAM=(typeof CHART_CAMERAS!=="undefined")?CHART_CAMERAS.slice():[];  // baked fallback
+  const CAM_LIVE="https://chartexp1.sha.maryland.gov/CHARTExportClientService/getCameraMapDataJSON.do";
+  let camLiveTried=false;
+  function camInBeltway(lat,lng){return lat!=null&&lng!=null&&lat>=39.19&&lat<=39.45&&lng>=-76.76&&lng<=-76.46;}
+  async function refreshCamerasLive(){
+    if(camLiveTried)return; camLiveTried=true;
+    try{
+      busy(true);
+      const data=await fetch(CAM_LIVE).then(r=>r.json());
+      busy(false);
+      const rows=(data&&data.data)||[];
+      const live=[];
+      rows.forEach(c=>{let lat=c.lat,lng=c.lon; if(lat==null||lng==null)return;
+        lat=+lat;lng=+lng; if(!camInBeltway(lat,lng))return;
+        live.push({id:c.id,name:(c.description||c.name||"Traffic camera").trim(),lat:+lat.toFixed(6),lng:+lng.toFixed(6),
+          video:c.publicVideoURL||"",route:((c.routePrefix||"")+" "+(c.routeNumber||"")).trim(),
+          online:String(c.opStatus||"").toUpperCase()==="OK",updated:c.lastCachedDataUpdateTime||c.lastUpdate||0});});
+      if(live.length){CAM=live;}        // use fresh list if we got one
+    }catch(e){busy(false);/* keep baked fallback */}
+    if(show.cameras)drawCameras();
+  }
+  function drawCameras(){
+    camLayer.clearLayers();
+    if(!show.cameras){if(map.hasLayer(camLayer))map.removeLayer(camLayer);return;}
+    if(!map.hasLayer(camLayer))camLayer.addTo(map);
+    if(!camLiveTried){refreshCamerasLive();}   // pull fresh list the first time it's turned on
+    CAM.forEach(c=>{
+      if(c.lat==null||c.lng==null)return;
+      if(!fcPass(c.lat,c.lng))return;   // forecast focus
+      const col=c.online?"#0ea5e9":"#94a3b8";
+      const m=L.marker([c.lat,c.lng],{icon:L.divIcon({className:"camdiv",
+        html:'<div class="campin" title="Live traffic camera">\uD83D\uDCF9</div>',iconSize:[20,20],iconAnchor:[10,10]})});
+      let html='<b>'+(c.name||"Traffic camera")+'</b>';
+      if(c.route)html+='<br><span style="color:#5d6b78">'+c.route+'</span>';
+      html+='<br><span style="color:#5d6b78">MDOT CHART traffic camera'+(c.online?"":" (offline now)")+'</span>';
+      if(c.video)html+='<br><a href="'+c.video+'" target="_blank" rel="noopener">\u25b6 Open LIVE video</a>'+
+                       '<br><span style="color:#94a3b8;font-size:11px">Opens MDOT\u2019s live stream (real-time) in a new tab. The live player shows the current time; image quality is set by MDOT.</span>';
+      m.bindPopup(html,{maxWidth:270});
+      m.addTo(camLayer);
+    });
+  }
+  // ---------- live weather stations (MDOT CHART RWIS) : precipitation focus ----------
+  const wxLayer=L.layerGroup();
+  let WX=(typeof CHART_WEATHER!=="undefined")?CHART_WEATHER.slice():[]; let wxTried=false; // baked fallback
+  const WX_LIVE="https://chartexp1.sha.maryland.gov/CHARTExportClientService/getRWISMapDataJSON.do";
+  async function refreshWeatherLive(){
+    if(wxTried)return; wxTried=true;
+    try{
+      busy(true);
+      const data=await fetch(WX_LIVE).then(r=>r.json());
+      busy(false);
+      const rows=(data&&data.data)||[];
+      WX=rows.filter(s=>s.lat!=null&&s.lon!=null&&camInBeltway(+s.lat,+s.lon)).map(s=>({
+        id:s.id,name:(s.name||s.description||"Weather station").trim(),lat:+(+s.lat).toFixed(6),lng:+(+s.lon).toFixed(6),
+        precip:s.precipitationType||"No Data Available",air:s.airTemp||"",rh:s.relativeHumidity||"",
+        wind:s.windDescription||"",updated:s.lastUpdate||s.lastCachedDataUpdateTime||0}));
+    }catch(e){busy(false);}
+    if(show.weather)drawWeather();
+  }
+  function drawWeather(){
+    wxLayer.clearLayers();
+    if(!show.weather){if(map.hasLayer(wxLayer))map.removeLayer(wxLayer);return;}
+    if(!map.hasLayer(wxLayer))wxLayer.addTo(map);
+    if(!wxTried){refreshWeatherLive();}   // try live; baked CHART_WEATHER shows meanwhile
+    WX.forEach(s=>{
+      if(!fcPass(s.lat,s.lng))return;   // forecast focus
+      const raining=/rain|snow|wet|precip/i.test(s.precip)&&!/no data|none/i.test(s.precip);
+      const col=raining?"#1d4ed8":"#0f766e";   // raining = strong blue, else deep teal
+      const m=L.marker([s.lat,s.lng],{icon:L.divIcon({className:"wxdiv",
+        html:'<div class="wxpin" style="background:'+col+'" title="Live weather station">\u2614</div>',
+        iconSize:[24,24],iconAnchor:[12,12]})});
+      let html='<b>'+s.name+'</b><br><span style="color:#5d6b78">MDOT CHART weather station (RWIS)</span>';
+      html+='<br><b>Precipitation:</b> '+(s.precip||"\u2014");
+      if(s.air)html+='<br>Air temp: '+s.air;
+      if(s.rh)html+='<br>Humidity: '+s.rh;
+      if(s.wind)html+='<br>Wind: '+s.wind;
+      if(s.updated)html+='<br><span style="color:#5d6b78">Updated '+stamp(s.updated)+' ('+agoLabel(s.updated)+')</span>';
+      html+='<br><span style="color:#94a3b8;font-size:11px">CHART reports precipitation type (rain/none), not amount in inches.</span>';
+      m.bindPopup(html,{maxWidth:260});
+      m.addTo(wxLayer);
+    });
+  }
+  // ---------- FEMA NFIP flood-insurance claims by ZIP (ZCTA choropleth) ----------
+  // ---------- USGS stream gauges (live gage height + streamflow) ----------
+  const usgsLayer=L.layerGroup();
+  let USG=(typeof USGS_GAUGES!=="undefined")?USGS_GAUGES.slice():[]; let usgsTried=false;
+  async function refreshUsgsLive(){
+    if(usgsTried)return; usgsTried=true;
+    try{
+      busy(true);
+      const u="https://waterservices.usgs.gov/nwis/iv/?format=json&bBox=-76.80,39.18,-76.45,39.46&parameterCd=00065,00060&siteStatus=active";
+      const d=await fetch(u).then(r=>r.json()); busy(false);
+      const sites={};
+      (d.value&&d.value.timeSeries||[]).forEach(t=>{
+        const src=t.sourceInfo,code=src.siteCode[0].value,nm=src.siteName;
+        const gl=src.geoLocation.geogLocation,lat=+gl.latitude.toFixed(6),lng=+gl.longitude.toFixed(6);
+        const vc=t.variable.variableCode[0].value,vals=t.values[0].value,last=vals&&vals.length?vals[vals.length-1]:null;
+        const s=sites[code]||(sites[code]={id:code,name:nm.replace(/\b\w/g,c=>c.toUpperCase()),lat,lng});
+        if(last&&last.value!=null&&last.value!==""&&last.value!=="-999999"){
+          if(vc==="00065"){s.gageHt=last.value;s.when=last.dateTime;}
+          if(vc==="00060"){s.flow=last.value;s.when=s.when||last.dateTime;}
+        }});
+      const arr=Object.values(sites); if(arr.length)USG=arr;
+    }catch(e){busy(false);}
+    if(show.usgs)drawUsgs();
+  }
+  function drawUsgs(){
+    usgsLayer.clearLayers();
+    if(!show.usgs){if(map.hasLayer(usgsLayer))map.removeLayer(usgsLayer);return;}
+    if(!map.hasLayer(usgsLayer))usgsLayer.addTo(map);
+    if(!usgsTried){refreshUsgsLive();}
+    USG.forEach(s=>{
+      if(s.lat==null||s.lng==null)return;
+      if(!fcPass(s.lat,s.lng))return;   // forecast focus
+      const m=L.marker([s.lat,s.lng],{icon:L.divIcon({className:"usgsdiv",
+        html:'<div class="usgspin" title="USGS stream gauge">\u25B2</div>',iconSize:[22,22],iconAnchor:[11,11]})});
+      let html='<b>'+s.name+'</b><br><span style="color:#5d6b78">USGS stream gauge #'+s.id+'</span>';
+      if(s.gageHt!=null)html+='<br><b>Gage height:</b> '+s.gageHt+' ft';
+      if(s.flow!=null)html+='<br>Streamflow: '+s.flow+' ft\u00b3/s';
+      if(s.when)html+='<br><span style="color:#5d6b78">Reading: '+stamp(Date.parse(s.when))+' ('+agoLabel(Date.parse(s.when))+')</span>';
+      html+='<br><a href="https://waterdata.usgs.gov/monitoring-location/'+s.id+'/" target="_blank" rel="noopener">USGS site page</a>';
+      m.bindPopup(html,{maxWidth:250}); m.addTo(usgsLayer);
+    });
+  }
+  // ---------- NOAA / NWS weather stations (live obs + precipitation) ----------
+  const noaaLayer=L.layerGroup();
+  let NOA=(typeof NOAA_STATIONS!=="undefined")?NOAA_STATIONS.slice():[]; let noaaTried=false;
+  function mm2in(v){return v==null?null:Math.round(v/25.4*100)/100;}
+  async function refreshNoaaLive(){
+    if(noaaTried)return; noaaTried=true;
+    try{
+      busy(true);
+      const out=[];
+      for(const sid of ["KBWI","KDMH","KMTN"]){
+        try{
+          const st=await fetch("https://api.weather.gov/stations/"+sid).then(r=>r.json());
+          const c=st.geometry.coordinates;
+          const o=(await fetch("https://api.weather.gov/stations/"+sid+"/observations/latest").then(r=>r.json())).properties;
+          const g=k=>(o[k]&&o[k].value!=null)?o[k].value:null;
+          out.push({id:sid,name:st.properties.name||sid,lat:+c[1].toFixed(6),lng:+c[0].toFixed(6),
+            tempC:g("temperature"),rh:g("relativeHumidity"),
+            precip1h_mm:g("precipitationLastHour"),precip3h_mm:g("precipitationLast3Hours"),
+            precip6h_mm:g("precipitationLast6Hours"),desc:o.textDescription||"",when:o.timestamp||""});
+        }catch(e){}
+      }
+      busy(false); if(out.length)NOA=out;
+    }catch(e){busy(false);}
+    if(show.noaa)drawNoaa();
+  }
+  function drawNoaa(){
+    noaaLayer.clearLayers();
+    if(!show.noaa){if(map.hasLayer(noaaLayer))map.removeLayer(noaaLayer);return;}
+    if(!map.hasLayer(noaaLayer))noaaLayer.addTo(map);
+    if(!noaaTried){refreshNoaaLive();}
+    NOA.forEach(s=>{
+      if(s.lat==null||s.lng==null)return;
+      if(!fcPass(s.lat,s.lng))return;   // forecast focus
+      const p1=mm2in(s.precip1h_mm),p3=mm2in(s.precip3h_mm),p6=mm2in(s.precip6h_mm);
+      const raining=(p1||p3||p6);
+      const col=raining?"#1d4ed8":"#6d28d9";
+      const m=L.marker([s.lat,s.lng],{icon:L.divIcon({className:"noaadiv",
+        html:'<div class="noaapin" style="background:'+col+'" title="NOAA/NWS weather station">\u2601</div>',iconSize:[24,24],iconAnchor:[12,12]})});
+      let html='<b>'+s.name+'</b><br><span style="color:#5d6b78">NOAA / NWS station '+s.id+'</span>';
+      if(s.desc)html+='<br>'+s.desc;
+      html+='<br><b>Precipitation</b>: '+(p1!=null?('last hr '+p1+' in'):'')+
+            (p3!=null?((p1!=null?' \u00b7 ':'')+'3 hr '+p3+' in'):'')+
+            (p6!=null?' \u00b7 6 hr '+p6+' in':'')+((p1==null&&p3==null&&p6==null)?'none reported':'');
+      if(s.tempC!=null)html+='<br>Temp: '+Math.round(s.tempC*9/5+32)+'\u00b0F';
+      if(s.rh!=null)html+='<br>Humidity: '+Math.round(s.rh)+'%';
+      if(s.when)html+='<br><span style="color:#5d6b78">Observed '+stamp(Date.parse(s.when))+' ('+agoLabel(Date.parse(s.when))+')</span>';
+      m.bindPopup(html,{maxWidth:250}); m.addTo(noaaLayer);
+    });
+  }
+  // ---------- FEMA NFIP flood-insurance claims by ZIP (ZCTA choropleth) ----------
+  const claimLayer=L.layerGroup();
+  const CLAIMS=(typeof FEMA_CLAIMS!=="undefined")?FEMA_CLAIMS:[];
+  // color ramp (OrRd) keyed to claim count
+  function claimColor(n){
+    if(!n)return "#f0f0f0";
+    if(n<10)return "#fee5d9"; if(n<30)return "#fcae91"; if(n<80)return "#fb6a4a";
+    if(n<200)return "#de2d26"; return "#a50f15";
+  }
+  function drawClaims(){
+    claimLayer.clearLayers();
+    const sub=document.getElementById("claimSubs");if(sub)sub.style.display=show.claims?"block":"none";
+    if(!show.claims){if(map.hasLayer(claimLayer))map.removeLayer(claimLayer);return;}
+    if(!map.hasLayer(claimLayer))claimLayer.addTo(map);
+    CLAIMS.forEach(c=>{
+      if(!c.geometry)return;
+      // forecast focus: only show ZIP areas that overlap the selected circle
+      if(focusActive()&&!geomIntersectsFocus(c.geometry))return;
+      const gj={type:"Feature",properties:{},geometry:c.geometry};
+      let html='<b>ZIP '+c.zip+'</b><br><span style="color:#5d6b78">FEMA NFIP flood-insurance claims</span>'+
+        '<br><b>'+c.n.toLocaleString()+'</b> paid claim'+(c.n===1?"":"s")+
+        (c.yrMin&&c.yrMax?' ('+c.yrMin+'\u2013'+c.yrMax+')':'');
+      if(c.paid)html+='<br>Total paid: <b>$'+Number(c.paid).toLocaleString()+'</b>';
+      if(c.avgDepthIn!=null){
+        const d=c.avgDepthIn, above=d>=0;
+        // little diagram: water level relative to the building's ground/first floor
+        const diagram=
+          '<div style="margin:5px 0;border:1px solid #e2e8f0;border-radius:6px;padding:5px 7px;background:#f8fafc;font-size:11px;line-height:1.4">'+
+            '<div style="font-weight:600;color:#334155">Water vs. building floor</div>'+
+            '<div>\uD83C\uDFE0 Building first floor = <b>0 in</b> (reference)</div>'+
+            (above
+              ? '<div style="color:#1d4ed8">\uD83C\uDF0A Avg flood reached <b>+'+d+' in ABOVE</b> the first floor</div>'
+              : '<div style="color:#0f766e">\uD83C\uDF0A Avg flood stayed <b>'+Math.abs(d)+' in BELOW</b> the first floor (crawlspace/ground, not into the living floor)</div>')+
+          '</div>';
+        html+=diagram;
+        html+='<span style="color:#94a3b8;font-size:11px">Average of all claims here over '+((c.yrMin&&c.yrMax)?(c.yrMin+'\u2013'+c.yrMax):'the record')+'. FEMA measures water depth relative to the building\u2019s first/lowest floor.</span>';
+      }
+      if(!c.n)html+='<br><span style="color:#5d6b78">No recorded claims</span>';
+      html+='<br><span style="color:#94a3b8;font-size:11px">Shaded by <b>number of claims</b>. FEMA redacts exact locations; shown by ZIP.</span>';
+      const poly=L.geoJSON(gj,{pane:"bndtop",   // bndtop is above the mask so it stays clickable
+        style:{color:"#b91c1c",weight:1,opacity:.6,fillColor:claimColor(c.n),fillOpacity:c.n?0.55:0.12},
+        onEachFeature:(ft,lyr)=>{
+          lyr.bindTooltip(html,{sticky:true});
+          lyr.bindPopup(html,{maxWidth:240});
+          lyr.on("mouseover",()=>lyr.setStyle({weight:2.5,fillOpacity:c.n?0.7:0.2}));
+          lyr.on("mouseout",()=>lyr.setStyle({weight:1,fillOpacity:c.n?0.55:0.12}));
+        }});
+      poly.addTo(claimLayer);
+    });
+  }
+  // ---------- Historical flood likelihood (data-driven, LOCAL; 311 + rainfall; NO model) ----------
+  const histLayer=L.layerGroup();
+  const HCELLS=(typeof FLOODHIST_CELLS!=="undefined")?FLOODHIST_CELLS:null;
+  const HPREC=(typeof FLOODHIST_PREC!=="undefined")?FLOODHIST_PREC:3;
+  // pre-parse cell keys to numeric coords once (for fast local lookup)
+  const _hcells=[];
+  if(HCELLS){for(const k in HCELLS){const p=k.split(",");_hcells.push([+p[0],+p[1],HCELLS[k]]);}}
+  // Pool the report-day rainfalls (tenths of an inch) from every cell within radMi of a point.
+  // Returns {thr, med, n, dist} — the LOCAL rainfall threshold at which flooding reports start
+  // right here, computed only from nearby 311 history (no big-area generalization).
+  function histLocal(lat,lng,radMi){
+    radMi=radMi||0.25;   // ~400 m default neighborhood around the point
+    const cosL=Math.cos(lat*Math.PI/180);
+    const rains=[]; let cells=0, nearest=1e9;
+    for(const c of _hcells){
+      const dx=(c[1]-lng)*cosL, dy=c[0]-lat;
+      const mi=Math.sqrt(dx*dx+dy*dy)*69;
+      if(mi<nearest)nearest=mi;
+      if(mi<=radMi){cells++;for(const v of c[2])rains.push(v/10);}  // tenths -> inches
+    }
+    if(!rains.length)return {n:0,dist:nearest};
+    rains.sort((a,b)=>a-b);
+    const pct=(arr,p)=>{const i=(arr.length-1)*p/100,lo=Math.floor(i),hi=Math.ceil(i);
+      return lo===hi?arr[lo]:arr[lo]+(arr[hi]-arr[lo])*(i-lo);};
+    return {thr:+pct(rains,20).toFixed(2), med:+pct(rains,50).toFixed(2),
+            n:rains.length, cells, dist:nearest};
+  }
+  // classify a LOCAL history record h against rainfall R (inches)
+  function histClassLocal(h,R){
+    if(!h||!h.n)return {k:"none",col:"#9aa7b3",
+      txt:`No 311 flooded-street reports recorded within ~\u00bc mile of this point${h&&isFinite(h.dist)?` (nearest history \u2248 ${h.dist.toFixed(1)} mi away)`:""}.`};
+    const conf=h.n>=8?"high":h.n>=3?"moderate":"low";
+    if(R>=h.thr) return {k:"likely",col:"#b91c1c",
+      txt:`<b>Likely.</b> This spot has flooded in <b>${h.n}</b> past rainstorm${h.n===1?"":"s"}; `+
+          `reports here start around <b>${h.thr}&Prime; of rain</b> (median ${h.med}&Prime;), and your `+
+          `${R.toFixed(1)}&Prime; forecast meets or exceeds that. Confidence: ${conf}.`};
+    if(R>=h.thr-0.4) return {k:"possible",col:"#f59e0b",
+      txt:`<b>Possible.</b> Local reports start around <b>${h.thr}&Prime;</b>; your ${R.toFixed(1)}&Prime; `+
+          `forecast is close. Based on ${h.n} past event${h.n===1?"":"s"} near here. Confidence: ${conf}.`};
+    return {k:"low",col:"#64748b",
+      txt:`<b>Lower chance.</b> Past flooding right here needed about <b>${h.thr}&Prime;</b>; `+
+          `your ${R.toFixed(1)}&Prime; forecast is below that. Based on ${h.n} past event${h.n===1?"":"s"} near here.`};
+  }
+  // short popup used by Pick-a-location / address when the Historical layer is on
+  function histPointMsg(lat,lng){
+    const R=curRainIn(), h=histLocal(lat,lng), cls=histClassLocal(h,R);
+    return `<br><span style="color:#5d6b78">Historical flood likelihood (local 311 + rainfall)</span>`+
+           `<br>For <b>${R.toFixed(1)}&Prime;</b> of rain: ${cls.txt}`;
+  }
+  // color each stored cell by its local trigger threshold (lower threshold = floods more easily)
+  function histCellColor(thr){
+    if(thr<=0.4)return "#b91c1c";   // floods at light rain
+    if(thr<=0.8)return "#f59e0b";
+    if(thr<=1.5)return "#eab308";
+    return "#64748b";
+  }
+  function drawHist(){
+    histLayer.clearLayers();
+    const sub=document.getElementById("histSubs");if(sub)sub.style.display=show.hist?"block":"none";
+    if(!show.hist){if(map.hasLayer(histLayer))map.removeLayer(histLayer);return;}
+    if(!map.hasLayer(histLayer))histLayer.addTo(map);
+    if(!HCELLS){toast("Historical flood data not built yet (run _make_floodhist.py).");return;}
+    const R=curRainIn();
+    // Draw each local history cell as a small dot sized by how often it floods and colored by
+    // its LOCAL threshold. This shows real, street-level evidence — not a big shaded blob.
+    _hcells.forEach(c=>{
+      const lat=c[0],lng=c[1],rl=c[2];
+      if(!inBeltway(lat,lng))return;
+      if(focusActive()&&!inFocus(lat,lng))return;          // focus clip
+      const h=histLocal(lat,lng,0.12);                     // tight pool for this cell
+      const cls=histClassLocal(h,R);
+      const n=rl.length;
+      const rad=Math.min(10,3+Math.sqrt(n));               // more report-days = bigger dot
+      // dot color = the rainfall this spot needs to flood (its local threshold); the
+      // Likely/Possible/Lower verdict vs the current rainfall is in the popup text
+      const thr=h.thr!=null?h.thr:(rl[Math.floor(rl.length*0.2)]/10);
+      const dotCol=histCellColor(thr);
+      // ring the dots that your current rainfall would trigger, so "likely" spots stand out
+      const ring=(cls.k==="likely")?"#111":"#ffffff";
+      const html=`<b>Historical flood spot</b><br><span style="color:#5d6b78">Local 311 flooded-street history</span>`+
+        `<br>${n} past rainstorm${n===1?"":"s"} flooded within ~110 m here; flooding starts around <b>${thr.toFixed(2)}&Prime;</b>.`+
+        `<br>For <b>${R.toFixed(1)}&Prime;</b> of rain (${MODE.cur==="forecast"?"forecast":"design storm"}): ${cls.txt}`+
+        `<div style="margin-top:4px;font-size:10px;color:#94a3b8">Open Baltimore 311 (2010\u2013present) + BWI rainfall. Reporting-biased; not a hydraulic model.</div>`;
+      const m=L.circleMarker([lat,lng],{pane:"bndtop",radius:rad,
+        color:ring,weight:cls.k==="likely"?2:1,fillColor:dotCol,
+        fillOpacity:0.82});
+      m.bindTooltip(html,{sticky:true});m.bindPopup(html,{maxWidth:250});
+      m.addTo(histLayer);
+    });
   }
   const newsLayer=L.layerGroup();
   function drawNews(){ if(map.hasLayer(newsLayer))map.removeLayer(newsLayer); } // News layer retired (folded into Social)
@@ -1632,6 +2503,7 @@
     if(!show.closures){if(map.hasLayer(rclLayer))map.removeLayer(rclLayer);return;}
     if(!map.hasLayer(rclLayer))rclLayer.addTo(map);
     RCL.forEach(r=>{
+      if(!fcPass(r.lat,r.lng))return;   // forecast focus
       const m=L.marker([r.lat,r.lng],{icon:L.divIcon({className:"rcldiv",
         html:'<div class="rclpin" title="Flood-related road closure">\u26D4</div>',iconSize:[20,20],iconAnchor:[10,10]})});
       m.bindPopup('<b>'+(r.name||"Road closure")+'</b><br><span style="color:#5d6b78">Known City flood-related road closure</span>');
@@ -1644,21 +2516,196 @@
     document.querySelectorAll("#"+id+" button").forEach(x=>x.classList.remove("on"));
     b.classList.add("on");S[key]=cast(b.dataset[key]);refresh();});}
   seg("rp","rp",Number);seg("dur","dur",Number);seg("cond","cond",String);
+
+  // ----- Forecast mode wiring (shares every downstream feature via scenKey/depthScale) -----
+  // rainfall-only depth ratio (excludes the animation factor, for display)
+  function fcRainScale(){const n=fcNearest(); let s=n.base>0?FC.rain/n.base:1;
+    if(s<0)s=0; if(s>2.5)s=2.5; return s;}
+  function fcFocusText(){
+    if(FC.lat==null||!(FC.rad>0))return "whole Beltway";
+    return "within "+FC.rad+" mi"+(FC.rad==1?"":"")+" of the chosen location";
+  }
+  function updateForecastNote(){
+    const el=document.getElementById("fcNote"); if(!el)return;
+    const loc=document.getElementById("fcLoc");
+    if(loc)loc.textContent=(FC.lat==null)
+      ? "No location chosen — forecast covers the whole Beltway."
+      : "Focused on "+(FC._name||(FC.lat.toFixed(4)+", "+FC.lng.toFixed(4)))+" ("+fcFocusText()+").";
+    if(MODE.cur!=="forecast"){el.textContent="";return;}
+    const n=fcNearest(), sc=fcRainScale();
+    el.innerHTML="Nearest CityCAT run: <b>"+n.rp+"-yr "+FC.dur+"-hr</b> ("+n.base+" in). "+
+      "Depths scaled \u00d7<b>"+sc.toFixed(2)+"</b> to your "+FC.rain.toFixed(1)+" in"+
+      (sc>=2.5?" (capped)":"")+". <span style=\"color:#94a3b8\">Pluvial demo \u2014 snaps to the pre-run library.</span>";
+  }
+  function setMode(m){
+    MODE.cur=m;
+    document.querySelectorAll("#floodMode button").forEach(x=>x.classList.toggle("on",x.dataset.mode===m));
+    const dp=document.getElementById("designPanel"), fp=document.getElementById("forecastPanel");
+    if(dp)dp.style.display=(m==="design")?"block":"none";
+    if(fp)fp.style.display=(m==="forecast")?"block":"none";
+    if(m!=="forecast"){clearFocusView();}
+    if(m==="forecast"&&typeof fcSetDirty==="function")fcSetDirty(false);  // start clean
+    updateForecastNote();
+    // changing scenario invalidates cached per-area stats keys automatically (keys include mode)
+    refresh();
+    if(m==="forecast"&&FC.lat!=null&&FC.rad>0)map.setView([FC.lat,FC.lng],14);
+  }
+  document.querySelectorAll("#floodMode button").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+  // set/replace the forecast focus point (called by address search + pick-a-location)
+  function setForecastFocus(lat,lng,name){
+    FC.lat=lat; FC.lng=lng; FC._name=name||null;
+    updateForecastNote();
+    if(MODE.cur==="forecast"){refresh(); if(FC.rad>0)map.setView([lat,lng],14);}
+  }
+  // mark the rainfall/duration as changed-but-not-applied (the map updates on "Show flood results")
+  let fcDirty=false;
+  function fcSetDirty(on){
+    fcDirty=on;
+    const p=document.getElementById("fcPending"); if(p)p.style.display=on?"block":"none";
+    const btn=document.getElementById("fcRun");
+    if(btn)btn.style.background=on?"#b4690a":"#0f3d5c";
+  }
+  // update the rainfall value + inputs, but DON'T redraw the map (wait for the apply button)
+  function setFcRain(v){
+    v=Math.max(0,Math.min(12,(+v)||0)); FC.rain=v;
+    const num=document.getElementById("fcRain"), rng=document.getElementById("fcRainRange");
+    if(num&&+num.value!==v)num.value=v;
+    if(rng&&+rng.value!==v)rng.value=Math.min(10,v);
+    updateForecastNote(); fcSetDirty(true);
+  }
+  // apply the current forecast rainfall/duration to the map
+  function runForecast(){
+    FC.animT=1;                               // show full result (reset any animation)
+    const fa=document.getElementById("fcAnim"); if(fa)fa.value=100;
+    const fan=document.getElementById("fcAnimNote"); if(fan)fan.textContent="Showing the modeled maximum (100%).";
+    fcSetDirty(false); updateForecastNote(); refresh();
+    if(FC.lat!=null&&FC.rad>0)map.setView([FC.lat,FC.lng],FC.rad<=0.5?15:FC.rad<=1?14:13);
+  }
+  (function(){
+    const num=document.getElementById("fcRain"), rng=document.getElementById("fcRainRange");
+    if(num)num.addEventListener("input",()=>setFcRain(num.value));
+    if(rng)rng.addEventListener("input",()=>setFcRain(rng.value));
+    const runBtn=document.getElementById("fcRun"); if(runBtn)runBtn.onclick=runForecast;
+    document.querySelectorAll("#fcDur button").forEach(b=>b.onclick=()=>{
+      document.querySelectorAll("#fcDur button").forEach(x=>x.classList.remove("on"));
+      b.classList.add("on"); FC.dur=Number(b.dataset.fcdur); updateForecastNote(); fcSetDirty(true);});
+    // focus radius (½/1/2 mi, or Beltway=0)
+    document.querySelectorAll("#fcRad button").forEach(b=>b.onclick=()=>{
+      document.querySelectorAll("#fcRad button").forEach(x=>x.classList.remove("on"));
+      b.classList.add("on"); FC.rad=Number(b.dataset.rad);
+      updateForecastNote(); refresh();
+      if(FC.rad>0&&FC.lat!=null)map.setView([FC.lat,FC.lng],FC.rad<=0.5?15:FC.rad<=1?14:13);
+      else map.fitBounds(beltwayBounds);
+    });
+  })();
+
+  // ----- Water build-up animation (illustrative: scales depths 0..max over the storm) -----
+  let fcAnimTimer=null;
+  function fcSetAnim(pct){
+    FC.animT=Math.max(0,Math.min(1,pct/100));
+    const note=document.getElementById("fcAnimNote");
+    if(note)note.textContent=(pct>=100)
+      ? "Showing the modeled maximum (100%)."
+      : "Showing \u2248 "+Math.round(pct)+"% of the way to the modeled maximum over the "+FC.dur+"-hr storm.";
+    updateFlood();               // redraw flood raster + buildings/roads at this water level
+    if(lastA)drawVectors(lastA); // recolor infrastructure markers at this level
+    updateBriefing();            // keep the headline counts in sync with the animation
+  }
+  function fcStopAnim(){
+    if(fcAnimTimer){clearInterval(fcAnimTimer);fcAnimTimer=null;}
+    const btn=document.getElementById("fcPlay"); if(btn)btn.innerHTML="\u25B6 Play";
+  }
+  function fcPlayAnim(){
+    const rng=document.getElementById("fcAnim"), btn=document.getElementById("fcPlay");
+    if(fcAnimTimer){fcStopAnim();return;}
+    if(btn)btn.innerHTML="\u2759\u2759 Pause";
+    let v=0; if(rng)rng.value=0; fcSetAnim(0);
+    // longer storms play a touch slower so 1-hr vs 24-hr read differently
+    const stepMs=FC.dur>=24?230:150;
+    fcAnimTimer=setInterval(()=>{v+=5; if(v>=100){v=100;}
+      if(rng)rng.value=v; fcSetAnim(v);
+      if(v>=100)fcStopAnim();},stepMs);
+  }
+  (function(){
+    const rng=document.getElementById("fcAnim"), btn=document.getElementById("fcPlay");
+    if(rng)rng.addEventListener("input",()=>{fcStopAnim();fcSetAnim(+rng.value);});
+    if(btn)btn.onclick=fcPlayAnim;
+  })();
+
   document.querySelectorAll("#bmCtl .bmopt").forEach(b=>b.onclick=()=>{
     document.querySelectorAll("#bmCtl .bmopt").forEach(x=>x.classList.remove("on"));
     b.classList.add("on");setBasemap(b.dataset.bm);});
 
-  document.getElementById("lpToggle").onclick=()=>{
-    const bd=document.getElementById("lpBody");
-    const open=bd.style.display!=="none";
-    bd.style.display=open?"none":"block";
-    document.getElementById("lpChev").textContent=open?"▸":"▾";};
+  // Layers, Legend and Emergency-facility panels are collapsed by default. CLICK a
+  // header to open that panel; it STAYS open until the user clicks another panel,
+  // which closes the previous one (accordion). Clicking the open panel closes it.
+  const _panels=[];
+  function syncChevrons(){
+    _panels.forEach(x=>{const cv=x.querySelector(".panchev");
+      if(cv)cv.textContent=x.classList.contains("pinopen")?"\u25BE":"\u25B8";});
+  }
+  function hoverPanel(panelId,headId,openByDefault){
+    const p=document.getElementById(panelId),h=document.getElementById(headId);
+    if(!p||!h)return;
+    p.classList.add("hoverpanel");            // collapsible via CSS
+    if(openByDefault)p.classList.add("pinopen");   // start expanded
+    _panels.push(p);
+    // independent toggle (each panel opens/closes on its own; others stay as they are)
+    h.addEventListener("click",ev=>{ if(ev.target.closest(".info")||ev.target.id==="facToggle")return;
+      p.classList.toggle("pinopen");
+      syncChevrons();
+    });
+  }
+  hoverPanel("lpanel","lpToggle",true);    // Layers open by default
+  hoverPanel("legend","legToggle",false);  // Legend hidden; opens when the user clicks it
+  hoverPanel("side","sideToggle",false);   // facility panel stays collapsed until clicked
+  syncChevrons();
 
-  function lyr(id,k,fn){document.getElementById(id).onchange=e=>{show[k]=e.target.checked;fn();};}
+  // point-data sources per layer key, so we can tell if a layer has anything in the focus
+  function layerPoints(k){
+    switch(k){
+      case "reports": return REP;
+      case "social":  return [].concat(SOC||[],YT||[]);
+      case "mycoast": return MYC;
+      case "closures":return RCL;
+      case "cameras": return CAM;
+      case "weather": return WX;
+      case "usgs":    return USG;
+      case "noaa":    return NOA;
+      case "fl311":   return (LIVE.fl311&&LIVE.fl311.features)?LIVE.fl311.features.map(f=>({lat:f.geometry.coordinates[1],lng:f.geometry.coordinates[0]})):null;
+      case "wb311":   return (LIVE.wb311&&LIVE.wb311.features)?LIVE.wb311.features.map(f=>({lat:f.geometry.coordinates[1],lng:f.geometry.coordinates[0]})):null;
+      default: return undefined;   // not a point layer we gate
+    }
+  }
+  const LAYER_LABEL={reports:"Validated flood photos",social:"Social media & newsletter reports",
+    mycoast:"MyCoast reports",closures:"Flood-related road closures",cameras:"Live traffic cameras",
+    weather:"CHART weather stations",usgs:"USGS stream gauges",noaa:"NOAA/NWS stations",
+    claims:"Flood-insurance claims",fl311:"311 flooded-street reports",wb311:"311 water-in-basement reports",
+    streams:"Streams",streamGrid:"StreamStats grid",landcover:"Land cover",soil:"Soil groups",fema:"FEMA flood hazard"};
+  // after a layer is turned on with a forecast focus active, warn if nothing is in the area
+  function checkLayerInFocus(k){
+    if(!focusActive()||!show[k])return;
+    const pts=layerPoints(k);
+    if(pts===undefined)return;                 // raster/other layer — skip the point check
+    const run=()=>{const arr=layerPoints(k);
+      if(!arr){setTimeout(run,700);return;}    // data still loading — re-check shortly
+      const any=arr.some(p=>p&&p.lat!=null&&inFocus(p.lat,p.lng));
+      if(!any)toast((LAYER_LABEL[k]||"This layer")+": none found in the selected area.");};
+    setTimeout(run,300);
+  }
+  function lyr(id,k,fn){document.getElementById(id).onchange=e=>{show[k]=e.target.checked;fn();
+    if(e.target.checked)checkLayerInFocus(k);};}
   lyr("lFlood","flood",()=>{updateFlood();if(lastA)drawVectors(lastA);});
   lyr("lFema","fema",drawFema);
   lyr("lRoads","roads",()=>{if(show.roads&&!roadFlood)loadFloodRoads();renderRoads();fetchViewRoads();});
-  lyr("lBldg","bldg",()=>{if(show.bldg&&!bldFlood)loadFloodBuildings();renderBld();fetchViewBld();});
+  // building-click hint: show while Buildings is on and the user hasn't opened a building popup yet
+  let _bldHintDone=false;
+  function updateBldgHint(){
+    const el=document.getElementById("bldgHint"); if(!el)return;
+    el.style.display=(show.bldg&&!_bldHintDone)?"block":"none";
+  }
+  function dismissBldgHint(){_bldHintDone=true;updateBldgHint();}
+  lyr("lBldg","bldg",()=>{if(show.bldg&&!bldFlood)loadFloodBuildings();renderBld();fetchViewBld();updateBldgHint();});
   lyr("lNb","nb",drawBoundaries);
   lyr("lWs","ws",()=>{if(show.ws)loadWsPop();drawBoundaries();});
   lyr("lStreams","streams",drawStreams);
@@ -1671,6 +2718,12 @@
   lyr("lSocial","social",drawSocial);
   lyr("lMyCoast","mycoast",drawMyCoast);
   lyr("lClosures","closures",drawClosures);
+  lyr("lCameras","cameras",drawCameras);
+  lyr("lWeather","weather",drawWeather);
+  lyr("lUsgs","usgs",drawUsgs);
+  lyr("lNoaa","noaa",drawNoaa);
+  lyr("lClaims","claims",drawClaims);
+  lyr("lHist","hist",drawHist);
   lyr("lInfra","infra",()=>{
     document.getElementById("infraSubs").style.display=show.infra?"block":"none";
     if(lastA)drawVectors(lastA);});
@@ -1723,11 +2776,26 @@
   }
   function showAddrResult(lat,lng,nm,fromLocal){
     if(addrMarker)map.removeLayer(addrMarker);addrMarker=L.marker([lat,lng]).addTo(map);map.setView([lat,lng],16);
+    // in forecast mode, an address also sets the focus the results center on
+    if(MODE.cur==="forecast")setForecastFocus(lat,lng,nm);
     if(!inBox(lat,lng)){addrMarker.bindPopup("<b>"+nm+"</b><br>Outside the modeled flood extent (study area is the Baltimore Beltway)."+(fromLocal?"<br><span style='color:#5d6b78'>Matched from known flood-report locations.</span>":"")).openPopup();return;}
-    const d=depthMaxLL(lat,lng,1);
-    addrMarker.bindPopup(d>=0.1?
-      "<b>"+nm+"</b><br><b>Flooded</b> here in the "+S.rp+"-year, "+S.dur+"-hour storm ("+d.toFixed(2)+" m / "+(d*3.281).toFixed(1)+" ft)."+(show.flood?"":" Turn on the Floodwater layer to see it."):
-      "<b>"+nm+"</b><br><b>Not flooded</b> at this address in the "+S.rp+"-year, "+S.dur+"-hour storm.").openPopup();
+    addrMarker.bindPopup(floodPointMsg(lat,lng,nm)).openPopup();
+  }
+  // shared flood message for a point — uses EXACT cell depth (matches the blue water &
+  // building shading, so a pin never says "flooded" where no water is drawn). In forecast
+  // mode the wording is a "possibility of flooding" (not a deterministic model statement).
+  function floodPointMsg(lat,lng,nm){
+    const d=depthLL(lat,lng);                 // exact cell, same as the water raster
+    const head=nm?("<b>"+nm+"</b><br>"):"";
+    const forecast=(MODE.cur==="forecast");
+    // the local historical-likelihood line is appended whenever the Historical layer is on
+    const hx=(show.hist?histPointMsg(lat,lng):"");
+    if(d>=0.10){
+      const verb=forecast?"<b>Possibility of flooding</b>":"<b>Flooded</b>";
+      return head+verb+" here in the "+scenLabel()+" ("+d.toFixed(2)+" m / "+(d*3.281).toFixed(1)+" ft)."+(show.flood?"":" Turn on the Floodwater layer to see it.")+hx;
+    }
+    const verb=forecast?"<b>Low / no</b> modeled flooding":"<b>Not flooded</b>";
+    return head+verb+" at this point in the "+scenLabel()+"."+hx;
   }
   async function findAddress(){const q=document.getElementById("addrInput").value.trim();if(!q)return;
     const btn=document.getElementById("addrBtn"),old=btn.textContent;btn.textContent="...";btn.disabled=true;
@@ -1772,13 +2840,37 @@
     const lat=e.latlng.lat,lng=e.latlng.lng;
     if(pickMarker)map.removeLayer(pickMarker);
     pickMarker=L.marker([lat,lng]).addTo(map);
+    // in forecast mode, the picked point also becomes the focus the results center on
+    if(MODE.cur==="forecast")setForecastFocus(lat,lng,"the picked point");
     let msg;
     if(!inBox(lat,lng))msg="This point is outside the modeled flood extent.";
-    else{const d=depthMaxLL(lat,lng,1);
-      msg=d>=0.10?`<b>Flooded</b> here in the ${S.rp}-year, ${S.dur}-hour storm: <b>${d.toFixed(2)} m</b> (${(d*3.281).toFixed(1)} ft).`
-                 :`<b>Not flooded</b> at this point in the ${S.rp}-year, ${S.dur}-hour storm.`;
-      if(!show.flood)msg+=" (Turn on the Floodwater layer to see it on the map.)";}
+    else{msg=floodPointMsg(lat,lng,null);
+      if(!show.flood&&depthLL(lat,lng)>=0.10)msg+=" (Turn on the Floodwater layer to see it on the map.)";}
     pickMarker.bindPopup(msg).openPopup();
+  });
+  // ----- building-detail + basement-risk on map click (reliable fallback for the canvas
+  // footprints: find the nearest loaded building to the click and open its detail popup) -----
+  function nearestBuilding(lat,lng){
+    const cosL=Math.cos(lat*Math.PI/180); let best=null,bd=1e9;
+    const scan=g=>{if(!g||!g.features)return;for(const f of g.features){const ct=fCentroid(f);if(!ct)continue;
+      const dx=(ct[1]-lng)*cosL,dy=ct[0]-lat,mi=Math.sqrt(dx*dx+dy*dy)*69;
+      if(mi<bd){bd=mi;best={f,ctr:ct};}}};
+    scan(bldFlood);scan(bldView);
+    return (best&&bd<=0.06)?best:null;   // within ~100 m of a loaded footprint
+  }
+  map.on("click",e=>{
+    if(pickMode)return;                 // pick-a-location handled above
+    if(!show.bldg)return;               // only when Buildings layer is on
+    const lat=e.latlng.lat,lng=e.latlng.lng;
+    const nb=nearestBuilding(lat,lng); if(!nb)return;
+    if(typeof dismissBldgHint==="function")dismissBldgHint();
+    const ctr=nb.ctr, dep=(show.flood?buildingFloodDepth(nb.f):0);  // shared strict footprint test
+    const pop=L.popup({maxWidth:270}).setLatLng([ctr[0],ctr[1]])
+      .setContent("Loading building details\u2026").openOn(map);
+    buildingPopupHTML(ctr[0],ctr[1],dep)
+      .then(html=>pop.setContent(html))
+      .catch(()=>pop.setContent('<b>Building</b><br>Street flood depth: '+(dep*39.3701).toFixed(1)+
+        ' in.<br><span style="color:#b45309">Could not load full details (needs internet).</span>'));
   });
   // ----- clear button: address marker, picked point, and any selected area -----
   const clearBtn=document.getElementById("clearBtn");
@@ -1788,12 +2880,20 @@
     if(selLayer&&selReset){try{selLayer.setStyle(selReset);}catch(e){}selLayer=null;selReset=null;}
     document.getElementById("addrInput").value="";
     pickMode=false;if(pickBtn)pickBtn.classList.remove("on");document.getElementById("map").style.cursor="";
+    // also clear the forecast focus + animation so results go back to the whole Beltway
+    FC.lat=null;FC.lng=null;FC._name=null;FC.animT=1;
+    if(typeof fcStopAnim==="function")fcStopAnim();
+    const fa=document.getElementById("fcAnim");if(fa)fa.value=100;
+    const fan=document.getElementById("fcAnimNote");if(fan)fan.textContent="Showing the modeled maximum (100%).";
+    clearFocusView();updateForecastNote();
+    if(MODE.cur==="forecast")refresh();
   };
   // Emergency facility panel: show-all toggle
   const facToggle=document.getElementById("facToggle");
-  if(facToggle)facToggle.onclick=()=>{facShowAll=!facShowAll;
+  if(facToggle)facToggle.onclick=(e)=>{e.stopPropagation();   // don't collapse the panel
+    facShowAll=!facShowAll;
     facToggle.textContent=facShowAll?"Show flooded only ▴":"Show all ▾";
-    if(lastA)refresh();};
+    refresh();};   // always re-render the facility list
 
   // welcome portal
   (function(){const wa=document.getElementById("wAccept");
@@ -1812,6 +2912,7 @@
   loadFloodBuildings();
   loadFloodRoads();
   loadAllBus();   // preload bus stops so the briefing can count flooded ones
+  if(typeof updateBldgHint==="function")updateBldgHint();   // show the "click a building" hint
   setTimeout(()=>map.invalidateSize(),200);
   window.addEventListener("resize",()=>map.invalidateSize());
 })();
